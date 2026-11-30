@@ -72,6 +72,12 @@ class JobConfig:
     daos_cont: Optional[str] = None
     initialize_logging: bool = False
 
+    # Retry worker pools that fail at startup until
+    # int(max_failed_node_fraction * nodes_per_block) nodes have failed
+    # See parsl_setup.startup_tolerant_launch_cmd
+    worker_start_tries: int = 3
+    max_failed_node_fraction: float = 0.01
+
 
 @dataclass
 class MetadataConfig:

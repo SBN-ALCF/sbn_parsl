@@ -3,6 +3,7 @@ import socket
 import pathlib
 import os
 import sys
+import time
 from typing import Optional
 from parsl.config import Config as ParslConfig
 from parsl.dataflow.memoization import BasicMemoizer
@@ -13,6 +14,9 @@ from parsl.launchers import MpiExecLauncher
 from parsl.executors.high_throughput.executor import DEFAULT_LAUNCH_CMD
 
 from sbn_parsl.config import Config
+
+# seconds a worker pool waits for the interchange to answer its address probe
+WORKER_ADDRESS_PROBE_TIMEOUT = 120
 
 
 def detect_active_env() -> Optional[str]:
@@ -188,6 +192,46 @@ def create_provider_by_hostname(cfg: Config, local: bool = False):
     )
 
 
+def startup_tolerant_launch_cmd(
+    launch_cmd: str,
+    fail_dir: str,
+    max_failed_nodes: int,
+    tries: int,
+    startup_window: int,
+) -> str:
+    """
+    Wrap the worker-pool launch so nodes that fails at startup do not kill the
+    entire block until the node count is > max_failed_nodes
+
+    The result is passed through str.format by parsl (see DEFAULT_LAUNCH_CMD
+    {{block_id}}), so the shell code should not contain literal braces.
+    """
+    return "\n".join(
+        [
+            f"SBN_FAIL_DIR={fail_dir}/$PBS_JOBID",
+            "SBN_TRY=0",
+            "while true; do",
+            "  SBN_TRY=$((SBN_TRY + 1))",
+            "  SBN_START=$(date +%s)",
+            "  SBN_RC=0",
+            f"  {launch_cmd} || SBN_RC=$?",
+            '  if [ "$SBN_RC" -eq 0 ]; then exit 0; fi',
+            f'  if [ $(( $(date +%s) - SBN_START )) -ge {startup_window} ]; then exit "$SBN_RC"; fi',
+            f'  if [ "$SBN_TRY" -lt {tries} ]; then',
+            '    echo "worker pool on $(hostname) failed at startup (attempt $SBN_TRY, rc=$SBN_RC); retrying" >&2',
+            "    sleep $((RANDOM % 60))",
+            "    continue",
+            "  fi",
+            '  mkdir -p "$SBN_FAIL_DIR" && touch "$SBN_FAIL_DIR/$(hostname)"',
+            '  SBN_NFAILED=$(ls "$SBN_FAIL_DIR" | wc -l)',
+            f'  echo "worker pool on $(hostname) failed to start after $SBN_TRY attempts; $SBN_NFAILED node(s) failed, {max_failed_nodes} allowed" >&2',
+            f'  if [ "$SBN_NFAILED" -gt {max_failed_nodes} ]; then exit "$SBN_RC"; fi',
+            "  exit 0",
+            "done",
+        ]
+    )
+
+
 def create_executor_by_hostname(cfg: Config, provider):
     from parsl import HighThroughputExecutor
 
@@ -221,10 +265,26 @@ def create_executor_by_hostname(cfg: Config, provider):
                 f"cp {pkg_path} /tmp && tar -xf {tarball_path} -C {dest_path} && rm -f {tarball_path}"
             )
 
+    # one directory per driver launch, so markers from an earlier run of the
+    # same workflow are never counted; $PBS_JOBID separates blocks within it
+    fail_dir = pathlib.PurePosixPath(working_dir) / "startup_failures" / (
+        f"{time.strftime('%Y%m%dT%H%M%S')}_{os.getpid()}"
+    )
+    max_failed_nodes = int(cfg.job.max_failed_node_fraction * cfg.job.nodes_per_block)
+
     launch_cmds = []
     if init_cmds:
         launch_cmds.append("\n".join(init_cmds))
-    launch_cmds.append(DEFAULT_LAUNCH_CMD)
+    launch_cmds.append(
+        startup_tolerant_launch_cmd(
+            DEFAULT_LAUNCH_CMD,
+            fail_dir=str(fail_dir),
+            max_failed_nodes=max_failed_nodes,
+            tries=cfg.job.worker_start_tries,
+            # the pool's own address probe waits up to address_probe_timeout
+            startup_window=WORKER_ADDRESS_PROBE_TIMEOUT + 180,
+        )
+    )
 
     exec_kwargs = {
         "label": "htex",
@@ -235,7 +295,7 @@ def create_executor_by_hostname(cfg: Config, provider):
         "max_workers_per_node": max_workers_per_node,
         "cores_per_worker": cfg.site.cores_per_worker,
         "address": address_by_interface("hsn0"),
-        "address_probe_timeout": 120,
+        "address_probe_timeout": WORKER_ADDRESS_PROBE_TIMEOUT,
         "cpu_affinity": cpu_affinity,
         "prefetch_capacity": 0,
         "provider": provider,

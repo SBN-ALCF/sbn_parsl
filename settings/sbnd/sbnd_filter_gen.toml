@@ -2,7 +2,7 @@
 nsubruns = 12288
 
 [workflow]
-streams = ["eta", "nuecc", "kaon", "ncdeltarad", "ccdeltarad"]
+streams = ["eta", "nuecc", "kaon", "ncdeltarad", "ccdeltarad", "qehyperon", "numuhyperon", "antinumuhyperon"]
 files_per_filter = 100
 
 [app.larsoft]
