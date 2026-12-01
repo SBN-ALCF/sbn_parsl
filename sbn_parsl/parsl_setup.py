@@ -204,11 +204,13 @@ def startup_tolerant_launch_cmd(
     entire block until the node count is > max_failed_nodes
 
     The result is passed through str.format by parsl (see DEFAULT_LAUNCH_CMD
-    {{block_id}}), so the shell code should not contain literal braces.
+    {{block_id}}), so the shell code should not contain literal braces. Every
+    variable that must be evaluated on the node is therefore written as \\$
+    below. Only $PBS_JOBID is left unescaped: it is the same for every node.
     """
-    return "\n".join(
+    script = "\n".join(
         [
-            f"SBN_FAIL_DIR={fail_dir}/$PBS_JOBID",
+            f"SBN_FAIL_DIR={fail_dir}/@PBS_JOBID",
             "SBN_TRY=0",
             "while true; do",
             "  SBN_TRY=$((SBN_TRY + 1))",
@@ -219,7 +221,7 @@ def startup_tolerant_launch_cmd(
             f'  if [ $(( $(date +%s) - SBN_START )) -ge {startup_window} ]; then exit "$SBN_RC"; fi',
             f'  if [ "$SBN_TRY" -lt {tries} ]; then',
             '    echo "worker pool on $(hostname) failed at startup (attempt $SBN_TRY, rc=$SBN_RC); retrying" >&2',
-            "    sleep $((RANDOM % 60))",
+            "    sleep $(( $(od -An -N2 -tu2 /dev/urandom) % 60 ))",
             "    continue",
             "  fi",
             '  mkdir -p "$SBN_FAIL_DIR" && touch "$SBN_FAIL_DIR/$(hostname)"',
@@ -230,6 +232,8 @@ def startup_tolerant_launch_cmd(
             "done",
         ]
     )
+    # escape for the heredoc; @PBS_JOBID marks the one write-time expansion
+    return script.replace("$", "\\$").replace("@PBS_JOBID", "$PBS_JOBID")
 
 
 def create_executor_by_hostname(cfg: Config, provider):
