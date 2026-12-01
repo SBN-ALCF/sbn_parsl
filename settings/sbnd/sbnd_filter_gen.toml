@@ -1,27 +1,28 @@
 [run]
 nsubruns = 12288
+task_order = "workflow"
 
 [workflow]
-streams = ["eta", "nuecc", "kaon", "ncdeltarad", "ccdeltarad", "qehyperon", "numuhyperon", "antinumuhyperon"]
+streams = ["eta", "nuecc", "kaon", "hyperon", "ncdeltarad", "ccdeltarad"]
 files_per_filter = 100
 
 [app.larsoft]
 software = "sbndcode"
-version = "v10_14_02_05"
+version = "v10_14_02_10_01"
 qual = "e26:prof"
 nevts = 125
 experiment = "sbnd"
 lar_args = ""
-first_run = 400
-env_file = "/lus/flare/projects/neutrinoGPU/larsoft_hpc/envs/sbndcode-v10_14_02_05.env"
+first_run = 800
+env_file = "/lus/flare/projects/neutrinoGPU/larsoft_hpc/envs/sbndcode-v10_14_02_11.env"
 overlays = [
 	"/lus/flare/projects/neutrinoGPU/larsoft_hpc/images/larsoft-v10_14_02.squashfs",
-	"/lus/flare/projects/neutrinoGPU/larsoft_hpc/images/sbnd-v10_14_02_05_delta.squashfs"
+	"/lus/flare/projects/neutrinoGPU/larsoft_hpc/images/sbnd-v10_14_02_11_delta.squashfs"
 ]
 
 [app.larsoft.tarballs]
-sbndcode = "/lus/flare/projects/neutrinoGPU/scisoft/tarballs/sbndcode-10.14.02.05-slf7-x86_64-e26-prof.tar.bz2"
-sbnd_data = "/lus/flare/projects/neutrinoGPU/scisoft/tarballs/sbnd_data-01.42.00-noarch.tar.bz2"
+sbndcode = "/lus/flare/projects/neutrinoGPU/scisoft/tarballs/sbndcode-10.14.02.11-slf7-x86_64-e26-prof.tar.bz2"
+sbnd_data = "/lus/flare/projects/neutrinoGPU/scisoft/tarballs/sbnd_data-01.43.00-noarch.tar.bz2"
 
 [job]
 queue = "prod"
@@ -34,7 +35,7 @@ initialize_logging = false
 
 # order matters: the workflow's stage order is read from these keys
 [workflow.fcls]
-gen = "prodgenie_corsika_proton_rockbox0p1_sbnd.fcl"
+gen = "prodgenie_corsika_proton_rockbox0p1_singlekaon_sbnd.fcl"
 filter = "run_sbnd_gen2_rare_signal_filter.fcl"
 g4 = "standard_g4_rockbox_sbnd.fcl"
 detsim = "standard_detsim_sbnd.fcl"
@@ -44,4 +45,4 @@ caf = "cafmakerjob_sbnd_sce_systtools_and_fluxwgt_and_g4rw.fcl"
 
 [app.larsoft.metadata]
 exe = "/lus/flare/projects/neutrinoGPU/larsoft_hpc/tools/sbndpoms_metadata_injector.sh"
-mdprojectversion = "v10_14_02_05"
+mdprojectversion = "v10_14_02_11"

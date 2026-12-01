@@ -19,7 +19,15 @@ def build_modify_fcl_cmd_sbnd_mc(context: RunContext, save_larcv: bool = True) -
     """Normal MC fcl command + supera output naming"""
     fcl_cmd = build_modify_fcl_cmd(context)
     fcl_name = context.fcl.name
-    if context.stage.stage_type == DefaultStageTypes.RECO1:
+    if context.stage.stage_type == DefaultStageTypes.GEN:
+        fcl_cmd = "\n".join(
+            [
+                fcl_cmd,
+                f'''echo "physics.producers.generator.DetectorLocation: \\"SBND-Dirt-Tight\\"" >> {fcl_name}''',
+                f'''echo "physics.producers.generator.XSecTable: \\"{context.cfg.larsoft.simulation_inputs}/GENIE/gxspl-NUsmall-withSingleKaon.xml\\"" >> {fcl_name}'''
+            ]
+        )
+    elif context.stage.stage_type == DefaultStageTypes.RECO1:
         # written to the node-local buffer, then copied to <out>/larcv/...
         larcv_name = f"larcv_{context.output_file.name}"
         if save_larcv:
@@ -53,7 +61,7 @@ sbnd_registry.register_runfunc("mc", mc_runfunc_sbnd)
 
 data_runfunc_sbnd = functools.partial(
     larsoft_runfunc,
-    lar_cmd_func=functools.partial(build_larsoft_cmd, decode_stream="out1"),
+    lar_cmd_func=functools.partial(build_larsoft_cmd, calib_ntuple_stage=DefaultStageTypes.RECO2, decode_stream="out1"),
     output_filename_func=functools.partial(output_filepath_generic, is_mc=False),
 )
 sbnd_registry.register_runfunc("data", data_runfunc_sbnd)

@@ -145,8 +145,11 @@ def output_filepath_generic(
         parts = [str(context.stage.stage_type.name)]
         if include_skip and context.lar_args.nskip > 0 and context.lar_args.nevts > 0:
             parts.append(f"{context.lar_args.nskip:03d}")
-        parts.append(context.input_files[0].name)
+        parts.append(context.input_files[0].stem)
+        if context.stage.is_first() and context.label:
+            parts.append(context.label)
         output_filename = "-".join(parts)
+        output_filename += context.input_files[0].suffix
 
     return _get_output_dir(context, use_label) / output_filename
 
@@ -271,8 +274,13 @@ def build_larsoft_cmd(
     # -T is always given: otherwise the fcl's TFileService file lands in the
     # run dir, which every stage of a combined task shares, and the template's
     # end-of-task sweep moves it into the final stage's output directory
+    # TODO the label copy code is copied from the generic output filepath function
     if calib_ntuple_stage and context.stage.stage_type == calib_ntuple_stage:
-        tfile_name = f"hists_{context.input_files[0].name}"
+        tfile_name = f"hists_{context.input_files[0].stem}"
+        if context.stage.is_first() and context.label:
+            tfile_name += '-' + context.label
+        tfile_name += context.input_files[0].suffix
+
         if save_calib_ntuple:
             tfile = local_buffer_path(
                 context, sibling_output_dir(context, "calib_ntuple") / tfile_name

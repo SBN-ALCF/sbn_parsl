@@ -48,21 +48,19 @@ STAGE_ORDER = [
 
 
 def stream_path(path, stream: str) -> pathlib.PurePosixPath:
-    """The per-stream file written alongside the filter's tracked output:
-    filter-X.root -> filter-X_<stream>.root"""
+    """Per-stream file name: filter-X.root -> filter-X_<stream>.root"""
     p = pathlib.PurePosixPath(str(path))
     return p.with_name(f"{p.stem}_{stream}{p.suffix}")
 
 
 def build_larsoft_cmd_filter(context: RunContext, streams) -> str:
     """
-    Run the filter over every GEN file in the funnel, writing each stream's
-    output module (out<stream>) to its own file next to the tracked output.
+    Run the filter over every input GEN file, writing each stream's
+    output module (out<stream>) to its own file next to the filter's tracked output.
 
-    The tracked output itself is an empty placeholder, touched only once lar
-    succeeds; downstream G4 stages read the stream files instead. The GEN
-    inputs are deleted after a successful filter -- see gen_runfunc for how a
-    restart copes with that.
+    The filter's output is an empty placeholder, created only once lar
+    succeeds. Downstream G4 stages read the stream files instead. The GEN
+    inputs are deleted after a successful filter -- see gen_runfunc.
     """
     if context.stage.stage_type != FILTER:
         raise RuntimeError("Tried to use the filter lar command on a non-filter stage")
@@ -89,16 +87,14 @@ def build_larsoft_cmd_filter(context: RunContext, streams) -> str:
 
 def gen_runfunc(self, fcl, parent_result, run_dir, executor, filter_stage, **kwargs):
     """
-    GEN runfunc that reruns a cached GEN whose output has been deleted.
+    GEN runfunc that reruns a cached GEN Stage even if the output has been deleted.
 
-    A successful filter deletes its GEN inputs. If the run dies after a filter
+    A successful filter deletes its GEN inputs. If the run ends after a filter
     finishes but before its success reaches the cache database, a restart finds
-    the GENs cached but the filter not, and would otherwise rerun the filter on
-    files that no longer exist. So: when a GEN is cached but its filter is not,
-    check that the GEN file is really there, and if not, mark it failed so it is
-    regenerated. When the filter is cached the GEN files are meant to be gone,
-    and nothing is checked; on a first run nothing is cached and nothing is
-    checked either.
+    the GENs cached but the filter not, and would rerun the filter on files
+    that no longer exist. Check that the GEN file exists, and if not, mark it
+    failed so it is rerun. When the filter is cached, the GEN files are meant
+    to be gone, and nothing is checked.
 
     Marking the GEN failed only forces a rerun with run.require_success = true
     (the default); without it a failed stage still counts as cached.
@@ -130,7 +126,7 @@ def gen_runfunc(self, fcl, parent_result, run_dir, executor, filter_stage, **kwa
 
 def g4_stream_runfunc(self, fcl, parent_result, run_dir, stream, **kwargs):
     """
-    G4 for one stream: read that stream's filter file instead of the filter's
+    G4 for one stream: read the stream's filter file instead of the filter's
     tracked placeholder, while still waiting on the placeholder's future.
     """
     outputs = []
@@ -215,6 +211,7 @@ class FilterGenExecutor(LArSoftExecutor):
             s_g4.add_parents(s_filter)
 
             # G4 runs in the detsim task, reco2 in the CAF task
+            s_detsim.combine = True
             s_g4.combine = True
             s_reco2.combine = True
 
