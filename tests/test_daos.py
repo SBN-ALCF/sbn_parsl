@@ -31,7 +31,7 @@ def _daos_cfg(runinfo, output=DAOS_OUT, pool="sbn_parsl_test_pool",
 
 
 def _stop(ex):
-    ex._monitor_stop.set()
+    ex.progress.stop()
     ex._db_worker_stop.set()
     ex._db_update_thread.join(timeout=30)
 
