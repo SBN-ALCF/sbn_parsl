@@ -273,11 +273,11 @@ echo "__HOOK__ENV \$(date +%s) \$(hostname)" | tee -a "${SBN_HOOKS:-/dev/null}"
 - **Names** are `[A-Z0-9_]+`, chosen by the template author. `START` and
   `END` are reserved and emitted by the shared start block and EXIT trap.
   `hostname` is optional per marker.
-- **Repeated markers:** if a name fires more than once in a try (e.g. inside
+- **Repeated markers:** if a name fires more than once in an attempt (e.g. inside
   the container retry loop), the last occurrence wins.
 - **Discovery is generic, in two places:**
   - At run time, the EXIT trap reads every `__HOOK__<NAME> <epoch>` line in
-    `$SBN_HOOKS` (truncated at `START`, so only this try's markers) into the
+    `$SBN_HOOKS` (truncated at `START`, so only this attempt's markers) into the
     `ph` object of the end line. Nothing in the telemetry code knows the
     names.
   - At startup, the driver scans each template string for `__HOOK__(\w+)`
@@ -306,7 +306,8 @@ template change only.
 
 The EXIT trap (the shared end block) emits `hook("END", host=True)`, builds
 the `end` line from `$?`, `$SBN_HOOKS`, the RSS file and the outputs file,
-and appends it. Because it's a trap, failed tasks get an `end` line too; only
+and appends it. The end line repeats the start time as `t`, and END is an
+offset in `ph` like any other hook, so an end line is readable on its own. Because it's a trap, failed tasks get an `end` line too; only
 SIGKILL (e.g. walltime) leaves a `start` line without an `end` line.
 
 Appends are done under `flock` on the JSONL file (the per-node flock
@@ -316,7 +317,7 @@ built in a shell variable first, so the locked section is a single
 
 The JSONL path is `$SBN_TELEMETRY_DIR/$PBS_JOBID/tasks_$(hostname).jsonl`,
 with `SBN_TELEMETRY_DIR` exported by `worker_init`. `inv`, `wf` and `stage`
-are template format arguments; `try` comes from the environment (below).
+are template format arguments.
 
 ### Other shared blocks
 
@@ -336,45 +337,36 @@ the telemetry code stays generic.
   without metadata (SPINE `.h5`) get just `f` and `b`. Hists files aren't
   passed to `output()`.
 
-### `try`
+### Attempts without a try number
 
-In parsl 2025.12.8 the try number exists only on the driver
-(`task_record['try_id']`, incremented on retry in `dflow.py:359`) and is
-passed to the worker only through `monitor_wrapper` when parsl monitoring is
-on, which it isn't here. App arguments can't carry it: they're fixed at
-submission and reused on every retry. But the HTEX worker exports every key
-of a task's resource specification into its environment as `PARSL_<KEY>`
-(`process_worker_pool.py:609-612`, called for every task at line 780), and
-the job script inherits that environment. We already send
-`{"priority": ...}`.
+Lines carry no parsl try number: getting it into the job would need a
+DFK patch (app arguments are fixed at submission and reused on every retry),
+and nothing needs it. An attempt is identified by `(inv, wf, stage, t)`,
+where `t` is its START time, written identically in its start and end lines:
 
-So, in `dfk_hacks.apply_hacks`:
+- A retry starts later, so it's a new key. Only the markers after the most
+  recent START count, because `$SBN_HOOKS` is truncated at START.
+- A start line with no end line of the same key was SIGKILLed.
+- Retry counts, if ever wanted: start lines per `(wf, stage)`.
+- `outputs` doesn't use this key (it de-duplicates on
+  `(workflow_id, stage_path, file)`), so two attempts of one stage starting in
+  the same second (a sub-second failure and immediate retry) would collide
+  harmlessly.
 
-- Wrap `dfk.launch_task` so that, before the original runs, it **replaces**
-  `task_record['resource_specification']` with a copy that adds
-  `"try": task_record['try_id']`. It must be a copy: the original dict is the
-  same object as the app's `parsl_resource_specification` kwarg, which feeds
-  the memo hash.
-- Allow `try` in `HighThroughputExecutor.validate_resource_spec`, which only
-  accepts `priority` (`executor.py:386-397`). The interchange reads only
-  `priority` from the spec (`interchange.py:335-336`), so the extra key
-  doesn't affect scheduling.
-
-The job script reads `$PARSL_TRY`. Every task sets it again, so a stale
-value from the worker's previous task can't leak through. Both patches depend
-on parsl internals and belong next to the other version-pinned hacks.
+The driver-side `failures` table keeps `try`, read from
+`task_record['try_id']`, which needs no patch.
 
 ### JSONL lines
 
 ```json
-{"ev":"start","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","try":0}
-{"ev":"end","t":1764803127,"inv":3,"wf":123456,"stage":"0_1","try":0,"rc":0,"ph":{"CONTAINER":4,"ENV":31,"HOOK":55,"EXE":61,"CLEAN":3088},"rss":3145728,"out":[{"f":"reco1-detsim-g4-gen-82b2-d61e-4167-5bb0.root","b":1834123456,"nev":50,"pot":2.5e17}]}
+{"ev":"start","t":1764800000,"inv":3,"wf":123456,"stage":"0_1"}
+{"ev":"end","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","rc":0,"ph":{"CONTAINER":4,"ENV":31,"HOOK":55,"EXE":61,"CLEAN":3088,"END":3127},"rss":3145728,"out":[{"f":"reco1-detsim-g4-gen-82b2-d61e-4167-5bb0.root","b":1834123456,"nev":50,"pot":2.5e17}]}
 ```
 
-A failed task has only the hooks it reached and no `out`:
+A failed task has only the hooks it reached (plus END) and no `out`:
 
 ```json
-{"ev":"end","t":1764801210,"inv":3,"wf":123457,"stage":"0_1","try":1,"rc":65,"ph":{"CONTAINER":3,"ENV":29,"HOOK":53,"EXE":58},"rss":2811904}
+{"ev":"end","t":1764800090,"inv":3,"wf":123457,"stage":"0_1","rc":65,"ph":{"CONTAINER":3,"ENV":29,"HOOK":53,"EXE":58,"END":1120},"rss":2811904}
 ```
 
 `ph` maps hook name to seconds after the start `t`. Since names are
@@ -383,7 +375,7 @@ template-defined, it's an object rather than a positional array; that costs
 
 Host and PBS job are not in the lines; they come from the file path.
 
-Size: ~60 B start + ~250 B end ~= 310 B per attempt, ~1.7 GB for 5.5M
+Size: ~50 B start + ~250 B end ~= 300 B per attempt, ~1.7 GB for 5.5M
 attempts. For typical 30-60 min tasks this is +5-10% on top of `lar_mon`.
 
 ## 4. `format_<inv>.json`
@@ -401,15 +393,15 @@ readable after the format changes, without a version field in each line.
 
   "tasks": {
     "path": "<pbs_jobid>/tasks_<host>.jsonl",
+    "attempt_key": ["inv", "wf", "stage", "t"],
     "fields": {
       "ev":    {"start": "job started", "end": "job exited (EXIT trap); absent if SIGKILLed, e.g. at walltime"},
-      "t":     "epoch s; job start for ev=start, job end for ev=end",
+      "t":     "epoch s of START; identical in an attempt's start and end lines",
       "inv":   "invocation (runinfo/NNN)",
       "wf":    "workflow id",
       "stage": "stage path within the workflow (stage_id tuple joined by _)",
-      "try":   "parsl try number",
       "rc":    "job script exit status",
-      "ph":    "hook name -> s after the start t, from __HOOK__ markers reached in this try; last occurrence wins",
+      "ph":    "hook name -> s after t, from __HOOK__ markers after the most recent START (END included); last occurrence wins",
       "rss":   "peak RSS over the commands this task ran under timed(), kB (GNU time)",
       "out":   {"f": "output file name", "b": "bytes", "nev": "event_count (if .root.json)", "pot": "mc.pot (if .root.json)"}
     },
@@ -456,7 +448,7 @@ Branches start from `main` (which now includes `feature/filter-gen`).
    `failures`, `progress`, views.
 3. **Template telemetry.** `hook`/`timed`/`output` fragments; shared start
    block and EXIT trap; flock append; hook sets for container, spack and
-   SPINE templates; `try` via the resource spec; `SBN_TELEMETRY_DIR`;
+   SPINE templates; `SBN_TELEMETRY_DIR`;
    `lar_mon` relocation; `format_<inv>.json` with template scanning.
 4. **`outputs` ingest.** Offset-tracked reader thread, standalone entry
    point, `v_output_totals`.
