@@ -227,9 +227,15 @@ usually isn't around when its jobs end.
 
 At 5M produced files, `outputs` is ~25 B/row plus the file name. Storing the
 file name dominates (~45 B), so ~350 MB in total; the other tables are
-negligible (thousands to tens of thousands of rows). If that's too much,
-`file` can be dropped from the key (one row per stage, with counts summed
-across its files).
+negligible (thousands to tens of thousands of rows).
+
+File names can't be dropped by recomputing them: they come from the fcl name,
+a salt and `stage_id_str` for first MC stages, and from input file names
+for downstream and data stages (`components.py:109`), so they aren't
+derivable in SQL. The fallback, if size matters, is one row per
+`(workflow_id, stage_path)` with `nfiles` and summed `bytes`/`nev`/`pot`
+(~150 MB at 5M); totals and de-duplication are unchanged, and the per-file
+names stay in the task JSONL. Decision: keep `file` for now.
 
 ## 3. Task JSONL: `tasks_<host>.jsonl`
 
@@ -292,10 +298,38 @@ applies (phase set to be defined).
 - Appends are done under `flock` on the JSONL file (the per-node flock pattern
   from 46fd74f already works on these filesystems). Lines are built in a shell
   variable first, so the locked section is a single `printf >>`.
-- `inv`, `wf`, `stage` and `try` are passed into the template as format
-  arguments (see open questions about `try`).
+- `inv`, `wf` and `stage` are passed into the template as format arguments.
+  `try` can't be: app arguments are fixed at submission and reused on
+  every retry. It comes from the environment instead, see below.
 - The JSONL path is `$SBN_TELEMETRY_DIR/$PBS_JOBID/tasks_$(hostname).jsonl`,
   with `SBN_TELEMETRY_DIR` exported by `worker_init`.
+
+### `try`
+
+In parsl 2025.12.8 the try number exists only on the driver
+(`task_record['try_id']`, incremented on retry in `dflow.py:359`) and is
+passed to the worker only through `monitor_wrapper` when parsl monitoring is
+on, which it isn't here. But the HTEX worker exports every key of a task's
+resource specification into its environment as `PARSL_<KEY>`
+(`process_worker_pool.py:609-612`, called for every task at line 780), and
+the job script inherits that environment. We already send
+`{"priority": ...}` (`components.py:514`).
+
+So, in `dfk_hacks.apply_hacks`:
+
+- Wrap `dfk.launch_task` so that, before the original runs, it **replaces**
+  `task_record['resource_specification']` with a copy that adds
+  `"try": task_record['try_id']`. It must be a copy: the original dict is the
+  same object as the app's `parsl_resource_specification` kwarg, which feeds
+  the memo hash.
+- Allow `try` in `HighThroughputExecutor.validate_resource_spec`, which only
+  accepts `priority` (`executor.py:386-397`). The interchange reads only
+  `priority` from the spec (`interchange.py:335-336`), so the extra key
+  doesn't affect scheduling.
+
+The job script then reads `$PARSL_TRY`. Each task sets the variable again, so
+a stale value from the worker's previous task can't leak through. Both patches
+depend on parsl internals and belong next to the other version-pinned hacks.
 
 ### `rss`
 
@@ -306,7 +340,8 @@ the container, the field is omitted and `lar_mon` remains the memory source.
 
 ### `out`
 
-In the `CLEAN` phase, for each ROOT file staged out: `b` from `stat`, `nev`
+In the `CLEAN` phase, for each ROOT file staged out that has a
+`.root.json` (so hists files are excluded): `b` from `stat`, `nev`
 and `pot` from its `.root.json` using the same patterns as
 `count_events.py` (`"event_count"`, `"mc.pot"`). A missing `pot` (e.g. data)
 is omitted.
@@ -391,29 +426,23 @@ Order is by dependency; each step is a separate PR-sized change with tests.
 
 ### Branch sequencing
 
-This branch is based on `main`. `sbn_parsl/progress.py` (where the progress
-monitor lives) and `workflows/sbnd_filter_gen.py` exist only on
-`feature/filter-gen`; on `main` the monitor is still `_monitor_loop` in
-`workflow.py:1173`. Either `feature/filter-gen` merges to `main` before step
-2, or step 2 targets `_monitor_loop` and is rebased afterwards. Merging
-`feature/filter-gen` first is simpler.
+`feature/filter-gen` (with `sbn_parsl/progress.py` and
+`workflows/sbnd_filter_gen.py`) merges into `main` first; implementation
+branches start from `main` after that.
 
 ## Open questions
 
-1. **`try` in the task.** Does parsl expose the try number to a bash app?
-   If not, `try` is dropped from the lines and start/end lines are paired by
-   `(inv, wf, stage)` plus order in the file.
+1. ~~`try` in the task~~: resolved, via the resource specification
+   (section 3, `try`).
 2. **GNU `time` in the containers.** Needs checking on the SBND and ICARUS
    images.
 3. **Per-lar-command phases** for combined tasks (e.g. `reco1-detsim-g4`):
    worth adding a marker between commands, or is one `lar` span enough?
-4. **`set -e` and the retry loop on exit code 255.** `set -e` (`templates.py:270`)
+4. **Deferred, not on this branch: `set -e` and the retry loop on exit code 255.** `set -e` (`templates.py:270`)
    is active when `singularity run` is called inside the `while` loop
    (`templates.py:278`), so a failing run likely exits the script before
-   `exit_code=$?`, and the retry never happens. Fix on this branch (it
-   touches the same template) or separately?
+   `exit_code=$?`, and the retry never happens.
 5. **`outputs` ingest timing.** Live thread every ~5 min (as above), or only
    at startup / standalone?
-6. **`file` in the `outputs` key.** Keep (exact per-file catalog, ~350 MB at
-   5M files) or drop (one row per stage)?
+6. ~~`file` in the `outputs` key~~: keep (section 2, Size).
 7. **SPINE phases.** Which markers make sense for `SPINE_TEMPLATE`?
