@@ -31,7 +31,7 @@ import queue
 from types import MethodType
 import itertools
 import pathlib
-from collections import deque
+from collections import Counter, deque
 import sqlite3
 import logging
 from enum import Flag, auto
@@ -42,6 +42,7 @@ from typing import List, Tuple, Dict, Optional, Callable, Any
 from parsl.executors.high_throughput.errors import ManagerLost as ManagerLostError
 
 from sbn_parsl.config import Config
+from sbn_parsl.progress import ProgressTracker
 
 
 @dataclass
@@ -959,45 +960,6 @@ class WorkflowExecutor:
         if self._future_limit:
             self._drain_batch = max(1, self.max_futures // 100)
 
-        # Worker slots this job asked for, used as the denominator when
-        # reporting how much of the machine is actually being fed. Mirrors the
-        # sizing in parsl_setup.create_executor_by_hostname. Best-effort: config
-        # may be mocked or incomplete, in which case we simply do not report it.
-        self._slot_estimate = 0
-        workers = None
-        try:
-            workers = cfg.job.max_workers_per_node or cfg.site.cpus_per_node
-            self._slot_estimate = int(cfg.job.nodes_per_block) * int(workers)
-        except (AttributeError, TypeError, ValueError):
-            self._slot_estimate = 0
-
-        if (
-            self._future_limit
-            and self._slot_estimate
-            and self.max_futures < self._slot_estimate
-        ):
-            print("=" * 60)
-            print(
-                f"WARNING: site.max_futures ({self.max_futures}) is below the "
-                f"{self._slot_estimate} worker slots this job requested "
-                f"({cfg.job.nodes_per_block} nodes x {workers} workers)."
-            )
-            print(
-                "Even if every outstanding future were immediately runnable, "
-                "the workers cannot all be kept busy. Raise site.max_futures."
-            )
-            print("=" * 60)
-
-        # Periodic progress/starvation report. See _monitor_loop.
-        self._monitor_interval = 60.0
-        # sample the interchange for its worker count every Nth tick; 0 disables
-        self._monitor_worker_interval = 5
-        self._monitor_stop = threading.Event()
-        self._monitor_thread = threading.Thread(
-            target=self._monitor_loop, daemon=True
-        )
-        self._monitor_thread.start()
-
         # for lots of futures (>10k), set is much faster than list)
         self._completed_queue = queue.SimpleQueue()
         self.futures = set()
@@ -1013,6 +975,14 @@ class WorkflowExecutor:
         self._file_skip_counter = 0
         self._success_counter = 0
         self._fail_counter = 0
+
+        # per-stage-type counts and the periodic progress/starvation report
+        self.progress = ProgressTracker(
+            cfg,
+            self.futures,
+            totals=lambda: (self._success_counter, self._fail_counter),
+        )
+        self.progress.start()
 
         # file tracking with sqlite
         self._db_update_thread = threading.Thread(
@@ -1078,121 +1048,6 @@ class WorkflowExecutor:
         """Mark that the workflow has actually started executing, which arms
         the science-hash compatibility check in app.entry_point on resume."""
         (self.runinfo_dir / ".launched").touch(exist_ok=True)
-
-    def _parsl_executors(self) -> List[Any]:
-        """Live parsl executors, or [] when parsl is not loaded (dry runs, tests)."""
-        try:
-            import parsl
-
-            dfk = parsl.dfk()
-        except Exception:
-            return []
-        return [
-            ex
-            for label, ex in getattr(dfk, "executors", {}).items()
-            if not label.startswith("_")
-        ]
-
-    @staticmethod
-    def _read(executor, name):
-        """Read an executor attribute that may be a plain value or a method."""
-        attr = getattr(executor, name, None)
-        if attr is None:
-            return None
-        return attr() if callable(attr) else attr
-
-    def _runnable_task_count(self) -> Optional[int]:
-        """
-        Tasks parsl has handed to an executor, i.e. whose dependencies are met.
-
-        This is the number that matters: self.futures counts everything we have
-        submitted, most of which may still be blocked behind a parent stage.
-        Returns None when parsl is not loaded.
-        """
-        executors = self._parsl_executors()
-        if not executors:
-            return None
-        total = 0
-        for ex in executors:
-            n = self._read(ex, "outstanding")
-            if isinstance(n, int):
-                total += n
-        return total
-
-    def _connected_worker_count(self) -> Optional[int]:
-        """
-        Worker count reported by the interchange.
-
-        Costs a ZMQ round trip that rides the interchange's main event loop and
-        has no client-side timeout, so this is sampled on a slow cadence only.
-        """
-        for ex in self._parsl_executors():
-            n = self._read(ex, "connected_workers")
-            if isinstance(n, int):
-                return n
-        return None
-
-    def log_progress(self, with_workers: bool = False) -> None:
-        """Print one line of submitted-vs-runnable-vs-slots progress."""
-        runnable = self._runnable_task_count()
-        if runnable is None:
-            return
-
-        submitted = len(self.futures)
-        parts = [f"submitted={submitted}", f"runnable={runnable}"]
-        if self._slot_estimate:
-            parts.append(f"slots={self._slot_estimate}")
-            parts.append(f"fed={100.0 * runnable / self._slot_estimate:.0f}%")
-        parts.append(f"ok={self._success_counter}")
-        parts.append(f"fail={self._fail_counter}")
-        line = "Progress: " + "  ".join(parts)
-
-        # the failure mode that is otherwise invisible: the future budget is
-        # full, so the submit loop is blocked, yet most of those futures are
-        # waiting on a parent stage and the workers sit idle
-        if (
-            self._future_limit
-            and self._slot_estimate
-            and submitted >= self.max_futures
-            and runnable < self._slot_estimate
-        ):
-            line += (
-                "  [STARVED: future budget full but most of it is blocked on"
-                " dependencies; raise site.max_futures or shorten the chain]"
-            )
-        print(line)
-
-        if with_workers:
-            workers = self._connected_worker_count()
-            if workers is not None:
-                print(
-                    f"Progress: connected_workers={workers}"
-                    f" (requested {self._slot_estimate})"
-                )
-
-    def _monitor_loop(self) -> None:
-        """
-        Report progress every _monitor_interval seconds until the run finishes.
-
-        Reads shared state directly instead of going through a queue: everything
-        it needs is a set length or an int counter, both safe to read from
-        another thread. Routing it through _db_event_queue would make the report
-        queue behind sqlite writes and Lustre backups, which is exactly when it
-        is most worth having. It runs off the submit loop so that the one
-        expensive sample -- the interchange round trip for the worker count --
-        never stalls task submission.
-        """
-        ticks = 0
-        while not self._monitor_stop.wait(self._monitor_interval):
-            ticks += 1
-            with_workers = bool(self._monitor_worker_interval) and (
-                ticks % self._monitor_worker_interval == 0
-            )
-            try:
-                self.log_progress(with_workers=with_workers)
-            except Exception as e:
-                # diagnostics must never take the run down
-                print(f"Progress monitor error (ignored): {e}")
 
     def task_priority(self, stage) -> int:
         """
@@ -1614,7 +1469,7 @@ class LArSoftExecutor(WorkflowExecutor):
                 print(f"All tasks submitted, draining {len(self.futures)} tasks")
                 self.get_task_results(min_done=self._drain_batch, min_time=5)
 
-        self._monitor_stop.set()
+        self.progress.stop()
         self._db_worker_stop.set()
         self._db_update_thread.join()
         print("Done")
@@ -1625,13 +1480,17 @@ class LArSoftExecutor(WorkflowExecutor):
                     f"{self._file_skip_counter} skipped stage(s) were found on disk "
                     "but missing from the cache database"
                 )
-            print(f"(success/fail) = ({self._success_counter}/{self._fail_counter})")
+            print(
+                f"(success/fail) = ({self._success_counter}/{self._fail_counter})"
+                + self.progress.totals_breakdown()
+            )
 
     def register_future(self, future):
         """
         Register a future for task tracking and database caching.
         """
         self.futures.add(future)
+        self.progress.note_rank(future.stage_type, future.stage_rank)
         self._register_future_callback(future)
 
     def _register_future_callback(self, future):
@@ -1661,6 +1520,8 @@ class LArSoftExecutor(WorkflowExecutor):
         initial_fail = self._fail_counter
         
         ndone = 0
+        batch_ok = Counter()
+        batch_fail = Counter()
         db_stage_batch = []
         db_workflow_batch = []
         
@@ -1694,17 +1555,22 @@ class LArSoftExecutor(WorkflowExecutor):
                     # a missing attribute is a bug in the runfunc, and must
                     # not be mistaken for a task failure by the handler below
                     stage_id = f.stage_id
+                    stage_type = getattr(f, "stage_type", "?")
                     success = False
                     try:
                         f.result()
                         success = True
                         db_stage_batch.append((stage_id, 0))
                         self._success_counter += 1
+                        batch_ok[stage_type] += 1
+                        self.progress.record(stage_type, success=True)
                     except Exception as e:
                         if not isinstance(e, ManagerLostError):
                             print(f"[FAILED] task {f.tid} {f.filepath} ({e})")
                             db_stage_batch.append((stage_id, 1))
                         self._fail_counter += 1
+                        batch_fail[stage_type] += 1
+                        self.progress.record(stage_type, success=False)
                         
                     if success and f.final:
                         counter = self._workflow_counters[f.workflow_id]
@@ -1727,8 +1593,10 @@ class LArSoftExecutor(WorkflowExecutor):
         npass = self._success_counter - initial_success
         nfail = self._fail_counter - initial_fail
         if verbose and (npass > 0 or nfail > 0):
-            print(f"Futures [SUCCESS]/[FAILED]: {npass}/{nfail}")
-
+            print(
+                f"Futures [SUCCESS]/[FAILED]: {npass}/{nfail}"
+                + self.progress.breakdown(batch_ok, batch_fail)
+            )
 
     def setup_single_workflow_wrapper(
         self, iteration: int, inputs=None, last_file=None

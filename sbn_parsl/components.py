@@ -342,6 +342,11 @@ def _transfer_ids(stage: Stage, future):
     future.workflow_id = stage.workflow_id
     future.stage_id = stage.stage_id_str
     future.final = stage.final
+    # for the per-type progress counts. A combined stage never gets here: its
+    # command runs inside the first non-combined descendant's task, so that
+    # descendant's type is the one counted.
+    future.stage_type = stage.stage_type.name
+    future.stage_rank = stage.stage_order.index(stage.stage_type)
 
 
 def larsoft_runfunc(

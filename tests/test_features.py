@@ -1,4 +1,5 @@
 import pathlib
+from collections import Counter
 from unittest.mock import MagicMock, patch
 from sbn_parsl.workflow import Workflow, Stage, DefaultStageTypes, StageResult
 from sbn_parsl.metadata import MetadataGenerator
@@ -536,7 +537,7 @@ def _run_execute(nsubruns, nworkers, cached=(), advances_per_wf=3, priorities=No
     ex._db_worker_stop = threading.Event()
     ex._db_update_thread = MagicMock()
     ex._mark_launched = lambda: None
-    ex._monitor_stop = threading.Event()
+    ex.progress = MagicMock(**{"totals_breakdown.return_value": ""})
     ex.workflow_in_db = lambda idx: idx in cached
     ex.task_order = "depth"
     ex._cycle = 0
@@ -656,30 +657,28 @@ def test_execute_without_cycle_leaves_depth_priority_global():
     assert first_of_last < last_of_first
 
 
-def _progress_executor(max_futures, slots, submitted, runnable, workers=None):
-    """Build a bare executor with just what log_progress reads."""
+def _tracker(max_futures, slots, submitted=0, runnable=0, workers=None):
+    """A ProgressTracker over a fake parsl executor, monitor thread not started."""
     import types
-    from sbn_parsl.workflow import WorkflowExecutor
+    from sbn_parsl.progress import ProgressTracker
 
-    ex = WorkflowExecutor.__new__(WorkflowExecutor)
-    ex.max_futures = max_futures
-    ex._future_limit = max_futures >= 0
-    ex._slot_estimate = slots
-    ex.futures = set(range(submitted))
-    ex._success_counter = 7
-    ex._fail_counter = 1
+    cfg = types.SimpleNamespace(
+        site=types.SimpleNamespace(max_futures=max_futures, cpus_per_node=slots),
+        job=types.SimpleNamespace(max_workers_per_node=None, nodes_per_block=1),
+    )
     fake = types.SimpleNamespace(
         outstanding=lambda: runnable,
         connected_workers=lambda: workers,
     )
-    ex._parsl_executors = lambda: [fake]
-    return ex
+    return ProgressTracker(
+        cfg, set(range(submitted)), totals=lambda: (7, 1), executors=lambda: [fake]
+    )
 
 
 def test_log_progress_flags_starvation(capsys):
     """Budget full but most of it blocked on dependencies: the invisible failure."""
-    ex = _progress_executor(max_futures=300, slots=200, submitted=300, runnable=100)
-    ex.log_progress()
+    t = _tracker(max_futures=300, slots=200, submitted=300, runnable=100)
+    t.log()
     out = capsys.readouterr().out
     assert "submitted=300" in out
     assert "runnable=100" in out
@@ -690,8 +689,8 @@ def test_log_progress_flags_starvation(capsys):
 
 def test_log_progress_quiet_when_healthy(capsys):
     """Budget full but enough runnable work to feed every slot: no warning."""
-    ex = _progress_executor(max_futures=300, slots=200, submitted=300, runnable=250)
-    ex.log_progress()
+    t = _tracker(max_futures=300, slots=200, submitted=300, runnable=250)
+    t.log()
     out = capsys.readouterr().out
     assert "fed=125%" in out
     assert "STARVED" not in out
@@ -699,25 +698,25 @@ def test_log_progress_quiet_when_healthy(capsys):
 
 def test_log_progress_no_warning_below_the_cap(capsys):
     """Under the cap the submit loop is free to catch up, so this is not starvation."""
-    ex = _progress_executor(max_futures=300, slots=200, submitted=50, runnable=40)
-    ex.log_progress()
+    t = _tracker(max_futures=300, slots=200, submitted=50, runnable=40)
+    t.log()
     assert "STARVED" not in capsys.readouterr().out
 
 
 def test_log_progress_samples_workers_only_when_asked(capsys):
-    ex = _progress_executor(300, 200, 300, 250, workers=198)
-    ex.log_progress()
+    t = _tracker(300, 200, 300, 250, workers=198)
+    t.log()
     assert "connected_workers" not in capsys.readouterr().out
-    ex.log_progress(with_workers=True)
+    t.log(with_workers=True)
     out = capsys.readouterr().out
     assert "connected_workers=198" in out and "requested 200" in out
 
 
 def test_log_progress_silent_without_parsl(capsys):
     """Dry runs and tests have no parsl loaded; the monitor must stay quiet."""
-    ex = _progress_executor(300, 200, 300, 100)
-    ex._parsl_executors = lambda: []
-    ex.log_progress()
+    t = _tracker(300, 200, 300, 100)
+    t.executors = lambda: []
+    t.log()
     assert capsys.readouterr().out == ""
 
 
@@ -739,7 +738,7 @@ def _real_executor(tmp_path, max_futures, nodes, cpus_per_node):
     # WorkflowExecutor.__init__ starts a thread targeting _backup_db_loop, which
     # is defined on the subclass, so the base class is not instantiable alone
     ex = LArSoftExecutor(cfg)
-    ex._monitor_stop.set()          # do not leave the monitor ticking in tests
+    ex.progress.stop()              # do not leave the monitor ticking in tests
     ex._db_worker_stop.set()
     return ex
 
@@ -748,7 +747,7 @@ def test_startup_warns_when_budget_cannot_fill_the_machine(tmp_path, capsys):
     """max_futures below the slot count means guaranteed idle workers."""
     ex = _real_executor(tmp_path, max_futures=1000, nodes=64, cpus_per_node=102)
     out = capsys.readouterr().out
-    assert ex._slot_estimate == 64 * 102
+    assert ex.progress.slot_estimate == 64 * 102
     assert "WARNING" in out and "max_futures (1000)" in out
     assert "6528 worker slots" in out
 
@@ -756,7 +755,7 @@ def test_startup_warns_when_budget_cannot_fill_the_machine(tmp_path, capsys):
 def test_startup_quiet_when_budget_exceeds_slots(tmp_path, capsys):
     ex = _real_executor(tmp_path, max_futures=250000, nodes=2048, cpus_per_node=102)
     out = capsys.readouterr().out
-    assert ex._slot_estimate == 208896
+    assert ex.progress.slot_estimate == 208896
     assert "WARNING" not in out
 
 
@@ -795,7 +794,7 @@ def test_workflow_executor_is_usable_on_its_own(tmp_path):
         # and the writer thread must be running, not merely constructed
         assert ex._db_update_thread.is_alive()
     finally:
-        ex._monitor_stop.set()
+        ex.progress.stop()
         ex._db_worker_stop.set()
         ex._db_update_thread.join(timeout=30)
     assert not ex._db_update_thread.is_alive()
@@ -815,7 +814,7 @@ def _base_executor(tmp_path):
         run=RunConfig(output=str(tmp_path)),
     )
     ex = WorkflowExecutor(cfg)
-    ex._monitor_stop.set()
+    ex.progress.stop()
     return ex
 
 
@@ -946,3 +945,76 @@ def test_no_wholesale_backup_when_disk_kept_up(tmp_path):
     finally:
         _shutdown(ex)
     assert calls == []
+
+
+def _typed_future(stage_type, rank, status=None):
+    """A stand-in DataFuture tagged the way _transfer_ids tags real ones."""
+    import types
+
+    class Fut:  # hashable, unlike SimpleNamespace, so it can live in futures
+        pass
+
+    f = Fut()
+    f.stage_type = stage_type
+    f.stage_rank = rank
+    f.parent = types.SimpleNamespace(
+        task_record=None if status is None else {"status": status}
+    )
+    return f
+
+
+def test_format_by_type_uses_stage_order():
+    from sbn_parsl.progress import format_by_type
+
+    ranks = {"GEN": 0, "FILTER": 1, "RECO1": 4}
+    counts = Counter({"RECO1": 8, "GEN": 1, "FILTER": 0, "MYSTERY": 2})
+    # zeros dropped, ranked types in stage order, unranked last
+    assert format_by_type(counts, ranks) == "GEN=1, RECO1=8, MYSTERY=2"
+    assert format_by_type(Counter(), ranks) == ""
+    # StageType names are lower-case; only the display is upper-cased
+    assert format_by_type(Counter(gen=2, detsim=1), {"gen": 0, "detsim": 3}) == "GEN=2, DETSIM=1"
+
+
+def test_batch_breakdown_sections():
+    from sbn_parsl.progress import batch_breakdown
+
+    ranks = {"GEN": 0, "FILTER": 1, "G4": 2}
+    assert batch_breakdown(Counter(GEN=50, FILTER=1), Counter(G4=1), ranks) == (
+        " (GEN=50, FILTER=1 | fail: G4=1)"
+    )
+    assert batch_breakdown(Counter(GEN=3), Counter(), ranks) == " (GEN=3)"
+    assert batch_breakdown(Counter(), Counter(), ranks) == ""
+
+
+def test_log_progress_breaks_down_runnable_and_ok(capsys):
+    from parsl.dataflow.states import States
+
+    t = _tracker(max_futures=300, slots=200, runnable=3)
+    t.type_rank.update({"GEN": 0, "FILTER": 1})
+    t.futures.update({
+        _typed_future("FILTER", 1, States.launched),
+        _typed_future("GEN", 0, States.launched),
+        _typed_future("GEN", 0, States.launched),
+        # still waiting on its parents: submitted, not runnable
+        _typed_future("FILTER", 1, States.pending),
+    })
+    for stage_type, n in [("GEN", 6), ("FILTER", 1)]:
+        for _ in range(n):
+            t.record(stage_type, success=True)
+    t.log()
+    out = capsys.readouterr().out
+    assert "runnable=3 (GEN=2, FILTER=1)" in out
+    assert "ok=7 (GEN=6, FILTER=1)" in out
+
+
+def test_register_future_records_stage_rank():
+    from sbn_parsl.workflow import LArSoftExecutor
+
+    ex = LArSoftExecutor.__new__(LArSoftExecutor)
+    ex.futures = set()
+    ex.progress = _tracker(max_futures=300, slots=200)
+    ex._register_future_callback = lambda f: None
+    ex.register_future(_typed_future("DETSIM", 3))
+    ex.register_future(_typed_future("GEN", 0))
+    ex.register_future(_typed_future("DETSIM", 3))
+    assert ex.progress.type_rank == {"DETSIM": 3, "GEN": 0}
