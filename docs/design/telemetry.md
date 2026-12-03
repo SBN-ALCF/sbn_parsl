@@ -28,14 +28,20 @@ directories currently sit next to the stage output directories.
   smaller follow-up jobs. Nothing may depend on a clean driver exit, and a
   SIGKILL at any moment must lose at most a few seconds of records and never
   corrupt or double-count anything.
+- **Nothing may depend on a later invocation.** A campaign's records must be
+  complete without running the driver again (no "fill in the previous run at
+  startup" steps).
 - **Scale.** Typical campaigns are millions of tasks. Anything per-task in a
   database must be a few tens of bytes per row.
 - **Run directories stay.** Each task's run directory is its working directory
   and absorbs whatever LArSoft writes; `.out`/`.err` stay in it.
+- **Not LArSoft-only.** Phase timing must work for any template (SPINE and
+  future apps), without prescribing which phases a template has.
 - **No backwards compatibility.** This lands on a new branch; in-flight
   campaigns (e.g. 1e9 filter-gen) finish on the old code.
-- **Out of scope:** a `sbn-parsl report` CLI. The databases ship with SQL
-  views instead; a report tool can come later on top of them.
+- **Out of scope:** a `sbn-parsl report` CLI, including PBS usage lookups.
+  The databases ship with SQL views and record the PBS job IDs a future CLI
+  needs.
 
 ## Overview
 
@@ -57,9 +63,9 @@ directories currently sit next to the stage output directories.
 
 Three sources of records:
 
-1. **Driver -> `telemetry.db`**: invocations, PBS blocks, parsl-side failures,
-   a progress time series, and the output catalog.
-2. **Each task -> `tasks_<host>.jsonl`**: start/end, phase timings, exit
+1. **Driver -> `telemetry.db`**: invocations, PBS job IDs, parsl-side
+   failures, a progress time series, and the output catalog.
+2. **Each task -> `tasks_<host>.jsonl`**: start/end, hook timings, exit
    status, peak RSS, and what it produced.
 3. **Each node -> `node_mon_<host>.jsonl`**: `lar_mon` resource sampling, as
    today.
@@ -68,15 +74,15 @@ Three sources of records:
 
 ## 1. Layout: run directories under `work/`
 
-Today `get_run_dir`/`get_caf_dir` (`workflow.py:1450`) root run directories
-at `output_dir`, and several workflows bypass them and call
+Today `get_run_dir`/`get_caf_dir` (`workflow.py`) root run directories at
+`output_dir`, and several workflows bypass them and call
 `utils.get_subrun_dir`/`get_caf_dir` directly with `output_dir` or
 `output_dir / <stream|var>` as the prefix:
 
+- `workflows/sbnd_filter_gen.py` (`stream_dir = output_dir / stream`)
 - `workflows/sbnd_mc_detsys_vars.py` (`var_dirs[var] = output_dir / var`)
 - `workflows/sbnd_mc_dentvar.py`
 - `workflows/aurora_test/sbnd_mc.py`
-- `workflows/sbnd_filter_gen.py` on `feature/filter-gen` (`stream_dir = output_dir / stream`)
 
 Change:
 
@@ -85,8 +91,7 @@ Change:
   `get_run_dir`/`get_caf_dir` become thin wrappers or are removed.
 - All workflows go through it; the `utils` helpers become private building
   blocks (tests updated accordingly).
-- `.out`/`.err` paths (`components.py:516`) are unchanged: they already follow
-  `run_dir`.
+- `.out`/`.err` paths (`components.py`, built from `run_dir`) are unchanged.
 - Dry-run test per workflow asserting no run directory is created outside
   `work/`.
 
@@ -98,7 +103,7 @@ parsl invocation (`runinfo/NNN`).
 A separate sqlite file next to the resume cache. The cache stays small and
 loads quickly on resume; telemetry grows over the campaign and is read only
 for analysis. It uses its own connection on the existing batched writer thread
-(`_backup_db_loop`, `workflow.py:1237`) with the same Lustre pragmas.
+(`_backup_db_loop`) with the same Lustre pragmas.
 
 Nothing here is per attempt: per-task detail lives in the task JSONL (section
 3). The only table that grows with task count is `outputs`, one row per
@@ -123,17 +128,14 @@ CREATE TABLE invocations (
   science_hash TEXT
 );
 
--- one row per PBS job running workers
+-- one row per PBS job running workers: what was asked for, and the job ID a
+-- future CLI uses for qstat/sbank lookups
 CREATE TABLE blocks (
   id            INTEGER PRIMARY KEY,
   invocation_id INTEGER REFERENCES invocations,
   parsl_block   TEXT,
   pbs_jobid     TEXT UNIQUE,
-  nodes_req     INTEGER, walltime_req INTEGER, submitted INTEGER,
-  -- resolved later, see "PBS accounting"
-  nodes_used INTEGER, t_start INTEGER, t_end INTEGER,
-  walltime_used INTEGER, node_hours_charged REAL,
-  acct_source   TEXT                             -- 'qstat' | 'sbank' | NULL
+  nodes_req     INTEGER, walltime_req INTEGER, submitted INTEGER
 );
 
 -- failures the task itself never sees: dependency failures, lost
@@ -168,7 +170,7 @@ CREATE TABLE jsonl_offsets (path TEXT PRIMARY KEY, offset INTEGER);
 ```
 
 `stage_path` is the stage_id tuple joined by `_` (the part of
-`stage_id_str`, `workflow.py:442`, after the workflow id).
+`stage_id_str` after the workflow id).
 
 ### Views
 
@@ -176,7 +178,7 @@ Shipped in the DB so that `sqlite3 telemetry.db 'select * from v_...'` or
 pandas is enough for the common questions:
 
 - `v_output_totals`: files, events, POT and bytes per stage type.
-- `v_node_hours`: per block and per invocation, requested vs. used vs. charged.
+- `v_blocks`: blocks per invocation with requested node-hours.
 - `v_failures_by_stage`: failure counts by stage type and kind.
 - `v_progress_latest`: last progress sample per invocation.
 
@@ -187,8 +189,8 @@ pandas is enough for the common questions:
   `ended IS NULL` was killed, and `heartbeat` is its end time to within one
   interval.
 - PBS sends SIGTERM shortly before SIGKILL at walltime. A SIGTERM handler
-  does a best-effort flush and sets `exit_reason = 'sigterm'`; nothing depends
-  on it running.
+  does a best-effort flush (including a final `outputs` ingest pass) and sets
+  `exit_reason = 'sigterm'`; nothing depends on it running.
 
 ### Filling `outputs` from the task JSONL
 
@@ -197,31 +199,28 @@ stored offset to the last complete line, upserts one `outputs` row per entry
 in `out` of each successful `end` line, and commits the new offset **in the
 same transaction**. Consequences:
 
-- A kill loses nothing: the next invocation resumes from the committed offset.
-- No double counting: a task that finished but was re-run because the cache
-  never recorded it writes the same `(workflow_id, stage_path, file)` key, and
-  `INSERT OR REPLACE` keeps one row.
+- A kill never corrupts or double-counts: the committed offset and rows
+  always agree.
+- No double counting across re-runs either: a task that finished but was
+  re-run because the cache never recorded it writes the same
+  `(workflow_id, stage_path, file)` key, and `INSERT OR REPLACE` keeps one
+  row.
+- After a kill, up to one interval of finished tasks is in the JSONL but not
+  yet in `outputs`. The ingest is a standalone function, so the future CLI
+  (or a one-liner until then) catches up without starting the driver. The
+  JSONL remains the complete record either way.
 
-The same code is callable at startup and as a standalone function, so a
-campaign whose last invocation was killed can be finished off without
-starting the driver.
+### PBS job IDs
 
-### PBS accounting
+Recorded when known; usage (walltime used, node-hours charged) is **not**
+looked up by the driver. A future CLI runs the `qstat -x -f` / `sbank`
+logic of `tools/pbs_usage.py` on the recorded IDs, which removes that tool's
+name-matching step.
 
-Job IDs are recorded when known; usage is resolved later, because the driver
-usually isn't around when its jobs end.
-
-- **Local mode** (driver in the same job, `LocalProvider`,
-  `parsl_setup.py:163`): the driver records `$PBS_JOBID` as both the
-  invocation's and the single block's job.
-- **Provider mode** (`PBSProProvider`, `parsl_setup.py:174`): the driver
-  records each block's job ID from the provider as it's submitted.
-- **Resolution:** at startup, each invocation runs one `qstat -x -f` on all
-  `blocks` with `acct_source IS NULL`, and falls back to `sbank-list-jobs`
-  for jobs that have aged out of PBS history. This is the logic in
-  `tools/pbs_usage.py`, moved into the package. There is always a follow-up
-  invocation (the straggler jobs), so this runs reliably; it is also
-  callable standalone.
+- **Local mode** (driver in the same job, `LocalProvider`): the driver
+  records `$PBS_JOBID` as both the invocation's and the single block's job.
+- **Provider mode** (`PBSProProvider`): the driver records each block's job
+  ID from the provider as it's submitted.
 
 ### Size
 
@@ -231,89 +230,123 @@ negligible (thousands to tens of thousands of rows).
 
 File names can't be dropped by recomputing them: they come from the fcl name,
 a salt and `stage_id_str` for first MC stages, and from input file names
-for downstream and data stages (`components.py:109`), so they aren't
-derivable in SQL. The fallback, if size matters, is one row per
-`(workflow_id, stage_path)` with `nfiles` and summed `bytes`/`nev`/`pot`
-(~150 MB at 5M); totals and de-duplication are unchanged, and the per-file
-names stay in the task JSONL. Decision: keep `file` for now.
+for downstream and data stages (`output_filepath_generic` in
+`components.py`), so they aren't derivable in SQL. The fallback, if size
+matters, is one row per `(workflow_id, stage_path)` with `nfiles` and summed
+`bytes`/`nev`/`pot` (~150 MB at 5M); totals and de-duplication are unchanged,
+and the per-file names stay in the task JSONL. Decision: keep `file` for now.
 
-## 3. Task JSONL: `tasks_<host>.jsonl`
+## 3. Task telemetry
 
-### Lines
+### Hooks: a generic marker block
 
-Each task appends two lines to the file for its node and PBS job:
+Templates no longer have a fixed set of phases. `templates.py` provides one
+bash fragment, and any template inserts it wherever it wants a phase boundary,
+under any name:
 
-```json
-{"ev":"start","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","try":0}
-{"ev":"end","t":1764803127,"inv":3,"wf":123456,"stage":"0_1","try":0,"rc":0,"ph":[4,31,52,55,61,3088],"rss":3145728,"out":[{"f":"reco1-detsim-g4-gen-82b2-d61e-4167-5bb0.root","b":1834123456,"nev":50,"pot":2.5e17}]}
+```python
+def hook(name: str, host: bool = False, escape: bool = False) -> str:
+    """One bash line marking the start of phase `name`.
+
+    escape=True for use inside an unquoted heredoc that another shell runs
+    (e.g. the container), so $(date) is evaluated there, at run time.
+    """
 ```
 
-A failed task's `ph` is truncated at the last phase it reached and it has no
-`out`:
+which expands to, for `hook("EXE")`:
 
-```json
-{"ev":"end","t":1764801210,"inv":3,"wf":123457,"stage":"0_1","try":1,"rc":65,"ph":[3,29,50,53,58],"rss":2811904}
+```bash
+echo "__HOOK__EXE $(date +%s)" | tee -a "${SBN_HOOKS:-/dev/null}"
 ```
 
-A task SIGKILLed (e.g. at walltime) has a `start` line and no `end` line.
+and for `hook("ENV", host=True, escape=True)` inside the container heredoc:
 
-Host and PBS job are not in the lines; they come from the file path. Field
-definitions are in `format_<inv>.json` (section 4).
+```bash
+echo "__HOOK__ENV \$(date +%s) \$(hostname)" | tee -a "${SBN_HOOKS:-/dev/null}"
+```
 
-Size: ~60 B start + ~200 B end ~= 260 B per attempt, ~1.4 GB for 5.5M
-attempts. For typical 30-60 min tasks this is +5-10% on top of `lar_mon`.
+- **One line, two destinations.** The marker still lands in `.out` for
+  humans, and `tee` appends it to `$SBN_HOOKS`, a small per-task file in the
+  run dir. In the escaped form `${SBN_HOOKS}` is deliberately left
+  unescaped: the outer shell substitutes the path when it builds the heredoc,
+  so the container needs no extra environment.
+- **Names** are `[A-Z0-9_]+`, chosen by the template author. `START` and
+  `END` are reserved and emitted by the shared start block and EXIT trap.
+  `hostname` is optional per marker.
+- **Repeated markers:** if a name fires more than once in a try (e.g. inside
+  the container retry loop), the last occurrence wins.
+- **Discovery is generic, in two places:**
+  - At run time, the EXIT trap reads every `__HOOK__<NAME> <epoch>` line in
+    `$SBN_HOOKS` (truncated at `START`, so only this try's markers) into the
+    `ph` object of the end line. Nothing in the telemetry code knows the
+    names.
+  - At startup, the driver scans each template string for `__HOOK__(\w+)`
+    and lists the names per template in `format_<inv>.json`, as
+    documentation.
 
-### Phases
+Default hook sets after this change (FHICL folds into ENV, LAR becomes EXE,
+the `CONTAINTER` typo becomes `CONTAINER`):
 
-The markers already printed by `CMD_TEMPLATE_CONTAINER`
-(`templates.py:248`) define the phases:
+| Template                  | Hooks between START and END            |
+|---------------------------|----------------------------------------|
+| `CMD_TEMPLATE_CONTAINER`  | CONTAINER, ENV, HOOK, EXE, CLEAN       |
+| `CMD_TEMPLATE_SPACK`      | ENV, HOOK, EXE, CLEAN                  |
+| `SPINE_TEMPLATE`          | to be chosen, e.g. CONTAINER, EXE, CLEAN (and LITIFY if wanted) |
 
-| Phase     | Starts at    | Covers                                                    |
-|-----------|--------------|-----------------------------------------------------------|
-| (start)   | `START`      | `t` of the start line                                      |
-| container | `CONTAINTER` | module load, 0-30 s jitter sleep, apptainer start          |
-| env       | `ENV`        | sourcing setup / `env_file`, package-variable rewrites    |
-| fhicl     | `FHICL`      | fcl lookup and copy                                        |
-| hook      | `HOOK`       | `pre_job_hook` (e.g. the merge command)                    |
-| lar       | `LAR`        | all lar commands of the task                               |
-| clean     | `CLEAN`      | stage-out of ROOT/JSON, buffer save, post hook              |
-| (end)     | `END`        | `t` of the end line                                        |
+Anything finer, such as one marker per lar command in a combined task, is a
+template change only.
 
-`CMD_TEMPLATE_SPACK` (`templates.py:193`) only has `START`/`END` today; it
-gains `FHICL`, `HOOK`, `LAR`, `CLEAN` and writes `null` for `container`/`env`.
-`SPINE_TEMPLATE` (`templates.py:130`) gets the same treatment where it
-applies (phase set to be defined).
+### Start block and EXIT trap
 
-### Mechanism in the templates
+`JOB_PRE` becomes the shared start block:
 
-- A `mark PHASE` shell function replaces the bare `echo "PHASE $(date +%s)
-  $(hostname)"`. It still echoes the same line, so `.out` reads the same, and
-  it appends `PHASE <epoch>` to a small marks file in the run dir. The run dir
-  is the container's cwd, so marks from inside the container land in the same
-  file.
-- `JOB_PRE` writes the `start` line.
-- An `EXIT` trap (installed in `JOB_PRE`) builds the `end` line from the marks
-  file, `$?`, the `rss` value and the outputs, and appends it. Using a trap
-  means failed tasks get an `end` line too.
-- Appends are done under `flock` on the JSONL file (the per-node flock pattern
-  from 46fd74f already works on these filesystems). Lines are built in a shell
-  variable first, so the locked section is a single `printf >>`.
-- `inv`, `wf` and `stage` are passed into the template as format arguments.
-  `try` can't be: app arguments are fixed at submission and reused on
-  every retry. It comes from the environment instead, see below.
-- The JSONL path is `$SBN_TELEMETRY_DIR/$PBS_JOBID/tasks_$(hostname).jsonl`,
-  with `SBN_TELEMETRY_DIR` exported by `worker_init`.
+1. Truncate `$SBN_HOOKS`, emit `hook("START", host=True)`.
+2. Append the `start` line to the JSONL.
+3. Install the EXIT trap.
+
+The EXIT trap (the shared end block) emits `hook("END", host=True)`, builds
+the `end` line from `$?`, `$SBN_HOOKS`, the RSS file and the outputs file,
+and appends it. Because it's a trap, failed tasks get an `end` line too; only
+SIGKILL (e.g. walltime) leaves a `start` line without an `end` line.
+
+Appends are done under `flock` on the JSONL file (the per-node flock
+pattern from `46fd74f` already works on these filesystems). Each line is
+built in a shell variable first, so the locked section is a single
+`printf >>`.
+
+The JSONL path is `$SBN_TELEMETRY_DIR/$PBS_JOBID/tasks_$(hostname).jsonl`,
+with `SBN_TELEMETRY_DIR` exported by `worker_init`. `inv`, `wf` and `stage`
+are template format arguments; `try` comes from the environment (below).
+
+### Other shared blocks
+
+Two more fragments, for the same reason as `hook`: templates opt in, and
+the telemetry code stays generic.
+
+- **`timed(cmd)`**: wraps an executable with GNU `time`
+  (`/usr/bin/time -a -o "$SBN_RSS" -f %M cmd`). `rss` in the end line is the
+  maximum over everything a task wrapped, in kB: for LArSoft, its sequential
+  lar commands; for SPINE, the python process. It never includes other
+  tasks' processes. If nothing was wrapped, or GNU `time` is missing in the
+  container, `rss` is omitted.
+- **`output(path)`**: called by a template's stage-out for each file it
+  produces; appends the path to `$SBN_OUTS`. At END each recorded file
+  becomes an `out` entry: `b` from `stat`, plus `nev`/`pot` from a sibling
+  `.root.json` if there is one (same patterns as `count_events.py`). Files
+  without metadata (SPINE `.h5`) get just `f` and `b`. Hists files aren't
+  passed to `output()`.
 
 ### `try`
 
 In parsl 2025.12.8 the try number exists only on the driver
 (`task_record['try_id']`, incremented on retry in `dflow.py:359`) and is
 passed to the worker only through `monitor_wrapper` when parsl monitoring is
-on, which it isn't here. But the HTEX worker exports every key of a task's
-resource specification into its environment as `PARSL_<KEY>`
+on, which it isn't here. App arguments can't carry it: they're fixed at
+submission and reused on every retry. But the HTEX worker exports every key
+of a task's resource specification into its environment as `PARSL_<KEY>`
 (`process_worker_pool.py:609-612`, called for every task at line 780), and
 the job script inherits that environment. We already send
-`{"priority": ...}` (`components.py:514`).
+`{"priority": ...}`.
 
 So, in `dfk_hacks.apply_hacks`:
 
@@ -327,24 +360,31 @@ So, in `dfk_hacks.apply_hacks`:
   `priority` from the spec (`interchange.py:335-336`), so the extra key
   doesn't affect scheduling.
 
-The job script then reads `$PARSL_TRY`. Each task sets the variable again, so
-a stale value from the worker's previous task can't leak through. Both patches
-depend on parsl internals and belong next to the other version-pinned hacks.
+The job script reads `$PARSL_TRY`. Every task sets it again, so a stale
+value from the worker's previous task can't leak through. Both patches depend
+on parsl internals and belong next to the other version-pinned hacks.
 
-### `rss`
+### JSONL lines
 
-Each lar command is run under GNU `time` (`/usr/bin/time -f %M`). `rss` is
-the maximum over the task's own sequential lar commands, in kB. It never
-includes other tasks' processes on the node. If GNU `time` is unavailable in
-the container, the field is omitted and `lar_mon` remains the memory source.
+```json
+{"ev":"start","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","try":0}
+{"ev":"end","t":1764803127,"inv":3,"wf":123456,"stage":"0_1","try":0,"rc":0,"ph":{"CONTAINER":4,"ENV":31,"HOOK":55,"EXE":61,"CLEAN":3088},"rss":3145728,"out":[{"f":"reco1-detsim-g4-gen-82b2-d61e-4167-5bb0.root","b":1834123456,"nev":50,"pot":2.5e17}]}
+```
 
-### `out`
+A failed task has only the hooks it reached and no `out`:
 
-In the `CLEAN` phase, for each ROOT file staged out that has a
-`.root.json` (so hists files are excluded): `b` from `stat`, `nev`
-and `pot` from its `.root.json` using the same patterns as
-`count_events.py` (`"event_count"`, `"mc.pot"`). A missing `pot` (e.g. data)
-is omitted.
+```json
+{"ev":"end","t":1764801210,"inv":3,"wf":123457,"stage":"0_1","try":1,"rc":65,"ph":{"CONTAINER":3,"ENV":29,"HOOK":53,"EXE":58},"rss":2811904}
+```
+
+`ph` maps hook name to seconds after the start `t`. Since names are
+template-defined, it's an object rather than a positional array; that costs
+~50 B per end line.
+
+Host and PBS job are not in the lines; they come from the file path.
+
+Size: ~60 B start + ~250 B end ~= 310 B per attempt, ~1.7 GB for 5.5M
+attempts. For typical 30-60 min tasks this is +5-10% on top of `lar_mon`.
 
 ## 4. `format_<inv>.json`
 
@@ -369,14 +409,13 @@ readable after the format changes, without a version field in each line.
       "stage": "stage path within the workflow (stage_id tuple joined by _)",
       "try":   "parsl try number",
       "rc":    "job script exit status",
-      "ph":    "phase start times, s after the start t, in 'phases' order; truncated at last phase reached; null = phase not in template",
-      "rss":   "peak RSS of this task's lar processes, kB (max over its sequential lar commands, from GNU time)",
-      "out":   {"f": "output file name", "b": "bytes", "nev": "event_count", "pot": "mc.pot"}
+      "ph":    "hook name -> s after the start t, from __HOOK__ markers reached in this try; last occurrence wins",
+      "rss":   "peak RSS over the commands this task ran under timed(), kB (GNU time)",
+      "out":   {"f": "output file name", "b": "bytes", "nev": "event_count (if .root.json)", "pot": "mc.pot (if .root.json)"}
     },
-    "phases": ["container", "env", "fhicl", "hook", "lar", "clean"],
-    "phase_sets": {
-      "container": ["container", "env", "fhicl", "hook", "lar", "clean"],
-      "spack":     [null, null, "fhicl", "hook", "lar", "clean"]
+    "hooks": {
+      "CMD_TEMPLATE_CONTAINER": ["START", "CONTAINER", "ENV", "HOOK", "EXE", "CLEAN", "END"],
+      "CMD_TEMPLATE_SPACK":     ["START", "ENV", "HOOK", "EXE", "CLEAN", "END"]
     }
   },
 
@@ -394,55 +433,47 @@ readable after the format changes, without a version field in each line.
 }
 ```
 
+`hooks` is generated by scanning the templates, so it can't drift from them.
 `interval_s` is taken from `site.monitor_cmd`. The `node_mon` field
 descriptions follow what `tools/lar_mon.sh` emits and change with it.
 
 ## 5. `lar_mon` placement
 
 `worker_init` currently starts `lar_mon` from `runinfo/NNN`
-(`parsl_setup.py:134`), so `node_mon_<host>.jsonl` lands there. It moves to
-`runinfo/telemetry/$PBS_JOBID/`, next to the task files. Content is
-unchanged. `plot_node_log.py` takes the new path.
+(`monitor_setup` in `parsl_setup.py`), so `node_mon_<host>.jsonl` lands
+there. It moves to `runinfo/telemetry/$PBS_JOBID/`, next to the task files.
+Content is unchanged. `plot_node_log.py` takes the new path.
 
 ## Implementation plan
 
 Order is by dependency; each step is a separate PR-sized change with tests.
+Branches start from `main` (which now includes `feature/filter-gen`).
 
 1. **Layout.** `run_dir(...)` executor method, `work/` root, migrate all
    workflows off direct `utils` calls, dry-run tests per workflow.
 2. **`telemetry.db` core.** Schema, writer integration, `invocations`
-   (with heartbeat and SIGTERM handler), `blocks` (job IDs only),
+   (with heartbeat and SIGTERM handler), `blocks` with PBS job IDs,
    `failures`, `progress`, views.
-3. **PBS accounting.** Move `pbs_usage.py` logic into the package; resolve
-   at startup and standalone.
-4. **Template telemetry.** `mark`, start line, EXIT trap, flock append, GNU
-   `time`, `out` extraction; spack and spine phases; `SBN_TELEMETRY_DIR`;
-   `lar_mon` relocation; `format_<inv>.json`.
-5. **`outputs` ingest.** Offset-tracked reader thread, startup and
-   standalone entry points, `v_output_totals`.
+3. **Template telemetry.** `hook`/`timed`/`output` fragments; shared start
+   block and EXIT trap; flock append; hook sets for container, spack and
+   SPINE templates; `try` via the resource spec; `SBN_TELEMETRY_DIR`;
+   `lar_mon` relocation; `format_<inv>.json` with template scanning.
+4. **`outputs` ingest.** Offset-tracked reader thread, standalone entry
+   point, `v_output_totals`.
 
-`tools/collect_task_times.py`, `tools/count_events.py` and
-`tools/pbs_usage.py` are retired or reduced to thin readers once 3-5 land.
-
-### Branch sequencing
-
-`feature/filter-gen` (with `sbn_parsl/progress.py` and
-`workflows/sbnd_filter_gen.py`) merges into `main` first; implementation
-branches start from `main` after that.
+Afterwards `tools/collect_task_times.py` and `tools/count_events.py` are
+retired (the `__HOOK__` prefix also changes the markers they parse).
+`tools/pbs_usage.py` stays until the CLI absorbs it; reading job IDs from
+`telemetry.db` instead of submit-script names is a small optional change.
 
 ## Open questions
 
-1. ~~`try` in the task~~: resolved, via the resource specification
-   (section 3, `try`).
-2. **GNU `time` in the containers.** Needs checking on the SBND and ICARUS
-   images.
-3. **Per-lar-command phases** for combined tasks (e.g. `reco1-detsim-g4`):
-   worth adding a marker between commands, or is one `lar` span enough?
-4. **Deferred, not on this branch: `set -e` and the retry loop on exit code 255.** `set -e` (`templates.py:270`)
-   is active when `singularity run` is called inside the `while` loop
-   (`templates.py:278`), so a failing run likely exits the script before
-   `exit_code=$?`, and the retry never happens.
-5. **`outputs` ingest timing.** Live thread every ~5 min (as above), or only
-   at startup / standalone?
-6. ~~`file` in the `outputs` key~~: keep (section 2, Size).
-7. **SPINE phases.** Which markers make sense for `SPINE_TEMPLATE`?
+1. **GNU `time` in the containers.** Needs checking on the SBND and ICARUS
+   images (and SPINE's).
+2. **SPINE hook set.** Which markers make sense for `SPINE_TEMPLATE`?
+3. **Repeated markers.** "Last occurrence wins" fits the container retry
+   loop; is there a case where the first occurrence (or all of them) matters?
+4. **Deferred, not on this branch:** `set -e` in `CMD_TEMPLATE_CONTAINER`
+   is active when `singularity run` is called inside the retry loop, so a
+   failing run likely exits the script before `exit_code=$?` and the retry on
+   exit code 255 never happens.
