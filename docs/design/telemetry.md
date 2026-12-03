@@ -55,7 +55,7 @@ directories currently sit next to the stage output directories.
     cmd/file_cache_<hash>.db                # resume cache, unchanged
     telemetry.db                            # NEW: driver-side records
     telemetry/
-      format_<inv>.json                     # NEW: describes the JSONL files
+      format_NNN.json                     # NEW: describes the JSONL files
       <pbs_jobid>/
         tasks_<host>.jsonl                  # NEW: one line per task start/end
         node_mon_<host>.jsonl               # lar_mon output, moved here
@@ -65,12 +65,12 @@ Three sources of records:
 
 1. **Driver -> `telemetry.db`**: invocations, PBS job IDs, parsl-side
    failures, a progress time series, and the output catalog.
-2. **Each task -> `tasks_<host>.jsonl`**: start/end, hook timings, exit
+2. **Each task -> `tasks_<host>.jsonl`**: start/end, phase timings, exit
    status, peak RSS, and what it produced.
 3. **Each node -> `node_mon_<host>.jsonl`**: `lar_mon` resource sampling, as
    today.
 
-`format_<inv>.json` documents (2) and (3).
+`format_NNN.json` documents (2) and (3).
 
 ## 1. Layout: run directories under `work/`
 
@@ -161,6 +161,7 @@ CREATE TABLE outputs (
   workflow_id INTEGER, stage_path TEXT,
   file TEXT,
   stage_type_id INTEGER, invocation_id INTEGER,
+  t_done INTEGER,                                -- epoch s the producing task ended
   bytes INTEGER, nev INTEGER, pot REAL,
   PRIMARY KEY (workflow_id, stage_path, file)
 ) WITHOUT ROWID;
@@ -178,6 +179,8 @@ Shipped in the DB so that `sqlite3 telemetry.db 'select * from v_...'` or
 pandas is enough for the common questions:
 
 - `v_output_totals`: files, events, POT and bytes per stage type.
+- `v_output_timeline`: per stage type, cumulative files, events and POT
+  against `t_done`, for the integrated production-rate plots.
 - `v_blocks`: blocks per invocation with requested node-hours.
 - `v_failures_by_stage`: failure counts by stage type and kind.
 - `v_progress_latest`: last progress sample per invocation.
@@ -224,8 +227,8 @@ name-matching step.
 
 ### Size
 
-At 5M produced files, `outputs` is ~25 B/row plus the file name. Storing the
-file name dominates (~45 B), so ~350 MB in total; the other tables are
+At 5M produced files, `outputs` is ~30 B/row plus the file name. Storing the
+file name dominates (~45 B), so ~375 MB in total; the other tables are
 negligible (thousands to tens of thousands of rows).
 
 File names can't be dropped by recomputing them: they come from the fcl name,
@@ -238,14 +241,14 @@ and the per-file names stay in the task JSONL. Decision: keep `file` for now.
 
 ## 3. Task telemetry
 
-### Hooks: a generic marker block
+### Marks: a generic marker block
 
-Templates no longer have a fixed set of phases. `templates.py` provides one
-bash fragment, and any template inserts it wherever it wants a phase boundary,
-under any name:
+Templates have no fixed set of phases. `templates.py` provides one bash
+fragment, and a template inserts it wherever it wants a phase boundary, under
+any name:
 
 ```python
-def hook(name: str, host: bool = False, escape: bool = False) -> str:
+def mark(name: str, host: bool = False, escape: bool = False) -> str:
     """One bash line marking the start of phase `name`.
 
     escape=True for use inside an unquoted heredoc that another shell runs
@@ -253,89 +256,136 @@ def hook(name: str, host: bool = False, escape: bool = False) -> str:
     """
 ```
 
-which expands to, for `hook("EXE")`:
+which expands to, for `mark("EXE")`:
 
 ```bash
-echo "__HOOK__EXE $(date +%s)" | tee -a "${SBN_HOOKS:-/dev/null}"
+echo "__MARK__EXE $(date +%s)" | tee -a "$SBN_TLM"
 ```
 
-and for `hook("ENV", host=True, escape=True)` inside the container heredoc:
+and for `mark("ENV", host=True, escape=True)` inside the container heredoc:
 
 ```bash
-echo "__HOOK__ENV \$(date +%s) \$(hostname)" | tee -a "${SBN_HOOKS:-/dev/null}"
+echo "__MARK__ENV \$(date +%s) \$(hostname)" | tee -a "$SBN_TLM"
 ```
 
 - **One line, two destinations.** The marker still lands in `.out` for
-  humans, and `tee` appends it to `$SBN_HOOKS`, a small per-task file in the
-  run dir. In the escaped form `${SBN_HOOKS}` is deliberately left
-  unescaped: the outer shell substitutes the path when it builds the heredoc,
-  so the container needs no extra environment.
+  humans, and `tee` appends it to `$SBN_TLM`, a small per-task scratch file
+  next to the task's `.out` (`<stem>.tlm`; tasks of one subrun share a run
+  dir). In the escaped form `$SBN_TLM` is deliberately left unescaped: the
+  outer shell substitutes the path when it builds the heredoc, so the
+  container needs no extra environment. The fragment contains no braces, so
+  it embeds safely in templates that are later run through `str.format`.
 - **Names** are `[A-Z0-9_]+`, chosen by the template author. `START` and
   `END` are reserved and emitted by the shared start block and EXIT trap.
   `hostname` is optional per marker.
-- **Repeated markers:** if a name fires more than once in an attempt (e.g. inside
-  the container retry loop), the last occurrence wins.
+- **No marks, no phases.** A template without marks records only START and
+  END (plus `rc`, `rss`, `out`).
+- **Repeated markers:** if a name fires more than once in an attempt (e.g.
+  inside the container retry loop), the last occurrence wins.
 - **Discovery is generic, in two places:**
-  - At run time, the EXIT trap reads every `__HOOK__<NAME> <epoch>` line in
-    `$SBN_HOOKS` (truncated at `START`, so only this attempt's markers) into the
-    `ph` object of the end line. Nothing in the telemetry code knows the
-    names.
-  - At startup, the driver scans each template string for `__HOOK__(\w+)`
-    and lists the names per template in `format_<inv>.json`, as
-    documentation.
+  - At run time, the end line's `ph` is built from every `__MARK__<NAME>
+    <epoch>` line in `$SBN_TLM` (truncated at `START`, so only this attempt's
+    markers). Nothing in the telemetry code knows the names.
+  - At startup, the driver scans each template string for `__MARK__(\w+)`
+    and lists the names per template in `format_NNN.json`, as documentation.
 
-Default hook sets after this change (FHICL folds into ENV, LAR becomes EXE,
+`HOOK` stays a mark name in the LArSoft templates (it times `pre_job_hook`);
+with the `__MARK__` prefix it no longer collides with anything.
+
+Default marks after this change (FHICL folds into ENV, LAR becomes EXE,
 the `CONTAINTER` typo becomes `CONTAINER`):
 
-| Template                  | Hooks between START and END            |
+| Template                  | Marks between START and END            |
 |---------------------------|----------------------------------------|
 | `CMD_TEMPLATE_CONTAINER`  | CONTAINER, ENV, HOOK, EXE, CLEAN       |
 | `CMD_TEMPLATE_SPACK`      | ENV, HOOK, EXE, CLEAN                  |
-| `SPINE_TEMPLATE`          | to be chosen, e.g. CONTAINER, EXE, CLEAN (and LITIFY if wanted) |
+| `SPINE_TEMPLATE`          | none to start with; add when wanted     |
 
-Anything finer, such as one marker per lar command in a combined task, is a
+Anything finer, such as one mark per lar command in a combined task, is a
 template change only.
+
+### The helper: `sbn_parsl/task_telemetry.py`
+
+Building JSON and appending it safely is done by one small, stdlib-only
+Python file, run **by path** with the worker's own interpreter:
+`"$SBN_PYTHON" "$SBN_TLM_HELPER" <command>`.
+
+- By path, because `import sbn_parsl` imports parsl (far too slow to pay
+  twice per task); the file imports nothing from the package.
+- It's always present on workers: they already import `sbn_parsl` to
+  unpickle the bash apps.
+- `SBN_PYTHON` (the worker's `sys.executable`) and `SBN_TLM_HELPER` are
+  exported by `worker_init`, so a template that sources its own environment
+  (e.g. spack) can't swap the interpreter out from under it.
+- Locking uses `fcntl.flock` inside the helper, so there's no dependency on
+  `flock(1)` or `jq`.
+
+Commands:
+
+| Command          | Does                                                                 |
+|------------------|----------------------------------------------------------------------|
+| `start`          | appends the `start` line, using the START mark's time from `$SBN_TLM` |
+| `end RC`         | builds the `end` line from `$SBN_TLM` (marks, RSS, outputs) and RC, appends it, deletes `$SBN_TLM` |
+| `timed CMD ...`  | runs CMD, records its peak RSS, exits with CMD's status               |
+
+Templates don't call the helper directly; the start block defines two shell
+functions for them (prefixed, so they can't collide with anything in a
+sourced environment):
+
+- `sbn_timed CMD ...`: the `timed` command above.
+- `sbn_output PATH`: records a produced file (appends `__OUT__ PATH` to
+  `$SBN_TLM`).
 
 ### Start block and EXIT trap
 
-`JOB_PRE` becomes the shared start block:
+The shared start block (in `JOB_PRE`):
 
-1. Truncate `$SBN_HOOKS`, emit `hook("START", host=True)`.
-2. Append the `start` line to the JSONL.
-3. Install the EXIT trap.
+```bash
+export SBN_TLM={tlm} SBN_INV={inv} SBN_WF={wf} SBN_STAGE={stage} SBN_TYPE={stage_type}
+: > "$SBN_TLM"
+sbn_output() ( echo "__OUT__ $1" >> "$SBN_TLM" )
+sbn_timed() ( "$SBN_PYTHON" "$SBN_TLM_HELPER" timed "$@" )
+{mark("START", host=True)}
+"$SBN_PYTHON" "$SBN_TLM_HELPER" start
+trap '__rc=$?; {mark("END", host=True)}; "$SBN_PYTHON" "$SBN_TLM_HELPER" end $__rc' EXIT
+```
 
-The EXIT trap (the shared end block) emits `hook("END", host=True)`, builds
-the `end` line from `$?`, `$SBN_HOOKS`, the RSS file and the outputs file,
-and appends it. The end line repeats the start time as `t`, and END is an
-offset in `ph` like any other hook, so an end line is readable on its own. Because it's a trap, failed tasks get an `end` line too; only
-SIGKILL (e.g. walltime) leaves a `start` line without an `end` line.
+The end line repeats the start time as `t`, and END is an offset in `ph`
+like any other mark, so an end line is readable on its own. Because it's a
+trap, failed tasks get an `end` line too; only SIGKILL (e.g. walltime) leaves
+a `start` line without an `end` line. A killed task's `.tlm` file is left
+behind in its run dir (small, and useful when debugging).
 
-Appends are done under `flock` on the JSONL file (the per-node flock
-pattern from `46fd74f` already works on these filesystems). Each line is
-built in a shell variable first, so the locked section is a single
-`printf >>`.
+The JSONL path, `$SBN_TELEMETRY_DIR/$PBS_JOBID/tasks_$(hostname).jsonl`, is
+computed once per node by `worker_init` and exported as `SBN_TASKS_JSONL`.
 
-The JSONL path is `$SBN_TELEMETRY_DIR/$PBS_JOBID/tasks_$(hostname).jsonl`,
-with `SBN_TELEMETRY_DIR` exported by `worker_init`. `inv`, `wf` and `stage`
-are template format arguments.
+### Peak memory, measured outside the container
 
-### Other shared blocks
+`sbn_timed` wraps the outermost command of the work, e.g. the whole
+`singularity run ... <<EOF` in `CMD_TEMPLATE_CONTAINER`, or the `eval` of the
+lar commands in `CMD_TEMPLATE_SPACK`. It runs the command as a child and,
+when it exits, reads `getrusage(RUSAGE_CHILDREN).ru_maxrss`: the peak RSS of
+the largest single process in the child's tree, provided each level waits for
+its children (shells do). So `rss` is effectively the peak of the biggest lar
+(or python, for SPINE) process the task ran, and nothing from other tasks on
+the node.
 
-Two more fragments, for the same reason as `hook`: templates opt in, and
-the telemetry code stays generic.
+- No GNU `time` needed, inside or outside the container.
+- Checked locally: a 300 MB allocation two levels down (python -> bash ->
+  python) is reported as ~330 MB.
+- **To verify on Aurora:** that apptainer's starter reaps its children so the
+  value propagates out of the container (expected, since `singularity run`
+  waits for the contained shell).
+- Exit status is preserved; a command killed by signal N exits 128+N.
+- `stdin` passes through, so the container heredoc works unchanged.
 
-- **`timed(cmd)`**: wraps an executable with GNU `time`
-  (`/usr/bin/time -a -o "$SBN_RSS" -f %M cmd`). `rss` in the end line is the
-  maximum over everything a task wrapped, in kB: for LArSoft, its sequential
-  lar commands; for SPINE, the python process. It never includes other
-  tasks' processes. If nothing was wrapped, or GNU `time` is missing in the
-  container, `rss` is omitted.
-- **`output(path)`**: called by a template's stage-out for each file it
-  produces; appends the path to `$SBN_OUTS`. At END each recorded file
-  becomes an `out` entry: `b` from `stat`, plus `nev`/`pot` from a sibling
-  `.root.json` if there is one (same patterns as `count_events.py`). Files
-  without metadata (SPINE `.h5`) get just `f` and `b`. Hists files aren't
-  passed to `output()`.
+### Outputs: `sbn_output PATH`
+
+A template's stage-out calls `sbn_output PATH` for each file it produces. At END
+each recorded file becomes an `out` entry: `b` from `stat`, plus `nev`/`pot`
+from a sibling `.root.json` if there is one (same patterns as
+`count_events.py`). Files without metadata (SPINE `.h5`) get just `f` and
+`b`. Hists files aren't passed to `sbn_output`.
 
 ### Attempts without a try number
 
@@ -345,7 +395,7 @@ and nothing needs it. An attempt is identified by `(inv, wf, stage, t)`,
 where `t` is its START time, written identically in its start and end lines:
 
 - A retry starts later, so it's a new key. Only the markers after the most
-  recent START count, because `$SBN_HOOKS` is truncated at START.
+  recent START count, because `$SBN_TLM` is truncated at START.
 - A start line with no end line of the same key was SIGKILLed.
 - Retry counts, if ever wanted: start lines per `(wf, stage)`.
 - `outputs` doesn't use this key (it de-duplicates on
@@ -359,28 +409,31 @@ The driver-side `failures` table keeps `try`, read from
 ### JSONL lines
 
 ```json
-{"ev":"start","t":1764800000,"inv":3,"wf":123456,"stage":"0_1"}
-{"ev":"end","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","rc":0,"ph":{"CONTAINER":4,"ENV":31,"HOOK":55,"EXE":61,"CLEAN":3088,"END":3127},"rss":3145728,"out":[{"f":"reco1-detsim-g4-gen-82b2-d61e-4167-5bb0.root","b":1834123456,"nev":50,"pot":2.5e17}]}
+{"ev":"start","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","type":"reco1-detsim-g4"}
+{"ev":"end","t":1764800000,"inv":3,"wf":123456,"stage":"0_1","type":"reco1-detsim-g4","rc":0,"ph":{"CONTAINER":4,"ENV":31,"HOOK":55,"EXE":61,"CLEAN":3088,"END":3127},"rss":3145728,"out":[{"f":"reco1-detsim-g4-gen-82b2-d61e-4167-5bb0.root","b":1834123456,"nev":50,"pot":2.5e17}]}
 ```
 
-A failed task has only the hooks it reached (plus END) and no `out`:
+A failed task has only the marks it reached (plus END) and no `out`:
 
 ```json
-{"ev":"end","t":1764800090,"inv":3,"wf":123457,"stage":"0_1","rc":65,"ph":{"CONTAINER":3,"ENV":29,"HOOK":53,"EXE":58,"END":1120},"rss":2811904}
+{"ev":"end","t":1764800090,"inv":3,"wf":123457,"stage":"0_1","type":"reco1-detsim-g4","rc":65,"ph":{"CONTAINER":3,"ENV":29,"HOOK":53,"EXE":58,"END":1120},"rss":2811904}
 ```
 
-`ph` maps hook name to seconds after the start `t`. Since names are
+`ph` maps mark name to seconds after the start `t`. Since names are
 template-defined, it's an object rather than a positional array; that costs
 ~50 B per end line.
 
 Host and PBS job are not in the lines; they come from the file path.
+`type` (the stage type) is, even though the driver could derive it from
+`wf` + `stage`: a standalone ingest has no workflow graph to derive it from,
+and it lets `outputs` and killed-task counts be grouped by stage type.
 
-Size: ~50 B start + ~250 B end ~= 300 B per attempt, ~1.7 GB for 5.5M
+Size: ~70 B start + ~270 B end ~= 340 B per attempt, ~1.9 GB for 5.5M
 attempts. For typical 30-60 min tasks this is +5-10% on top of `lar_mon`.
 
-## 4. `format_<inv>.json`
+## 4. `format_NNN.json`
 
-Written by the driver at startup to `runinfo/telemetry/format_<inv>.json`,
+Written by the driver at startup to `runinfo/telemetry/format_NNN.json`,
 before any task runs. Every task line carries `inv`, so each line is
 interpreted with the format of the invocation that wrote it; old lines stay
 readable after the format changes, without a version field in each line.
@@ -400,12 +453,13 @@ readable after the format changes, without a version field in each line.
       "inv":   "invocation (runinfo/NNN)",
       "wf":    "workflow id",
       "stage": "stage path within the workflow (stage_id tuple joined by _)",
+      "type":  "stage type",
       "rc":    "job script exit status",
-      "ph":    "hook name -> s after t, from __HOOK__ markers after the most recent START (END included); last occurrence wins",
-      "rss":   "peak RSS over the commands this task ran under timed(), kB (GNU time)",
+      "ph":    "mark name -> s after t, from __MARK__ lines after the most recent START (END included); last occurrence wins",
+      "rss":   "peak RSS of the largest process run under sbn_timed, kB (getrusage RUSAGE_CHILDREN)",
       "out":   {"f": "output file name", "b": "bytes", "nev": "event_count (if .root.json)", "pot": "mc.pot (if .root.json)"}
     },
-    "hooks": {
+    "marks": {
       "CMD_TEMPLATE_CONTAINER": ["START", "CONTAINER", "ENV", "HOOK", "EXE", "CLEAN", "END"],
       "CMD_TEMPLATE_SPACK":     ["START", "ENV", "HOOK", "EXE", "CLEAN", "END"]
     }
@@ -425,7 +479,7 @@ readable after the format changes, without a version field in each line.
 }
 ```
 
-`hooks` is generated by scanning the templates, so it can't drift from them.
+`marks` is generated by scanning the templates, so it can't drift from them.
 `interval_s` is taken from `site.monitor_cmd`. The `node_mon` field
 descriptions follow what `tools/lar_mon.sh` emits and change with it.
 
@@ -435,6 +489,14 @@ descriptions follow what `tools/lar_mon.sh` emits and change with it.
 (`monitor_setup` in `parsl_setup.py`), so `node_mon_<host>.jsonl` lands
 there. It moves to `runinfo/telemetry/$PBS_JOBID/`, next to the task files.
 Content is unchanged. `plot_node_log.py` takes the new path.
+
+## Demo
+
+`docs/design/demo/` builds an output directory in this layout with real
+telemetry: the job scripts are built from prototype fragments
+(`fragments.py`), `task_telemetry.py` writes the JSONL, and
+`telemetry_db.py` holds the schema, views and ingest. Parsl, PBS, the
+container and lar are simulated. See `docs/design/demo/README.md`.
 
 ## Implementation plan
 
@@ -446,26 +508,26 @@ Branches start from `main` (which now includes `feature/filter-gen`).
 2. **`telemetry.db` core.** Schema, writer integration, `invocations`
    (with heartbeat and SIGTERM handler), `blocks` with PBS job IDs,
    `failures`, `progress`, views.
-3. **Template telemetry.** `hook`/`timed`/`output` fragments; shared start
-   block and EXIT trap; flock append; hook sets for container, spack and
-   SPINE templates; `SBN_TELEMETRY_DIR`;
-   `lar_mon` relocation; `format_<inv>.json` with template scanning.
+3. **Template telemetry.** `mark` fragment, `task_telemetry.py` helper
+   (`start`/`end`/`timed`), `sbn_timed`/`sbn_output`; shared start block and EXIT trap;
+   marks for the container and spack templates; `SBN_TELEMETRY_DIR`,
+   `SBN_TASKS_JSONL`, `SBN_PYTHON`, `SBN_TLM_HELPER` in `worker_init`;
+   `lar_mon` relocation; `format_NNN.json` with template scanning.
 4. **`outputs` ingest.** Offset-tracked reader thread, standalone entry
    point, `v_output_totals`.
 
 Afterwards `tools/collect_task_times.py` and `tools/count_events.py` are
-retired (the `__HOOK__` prefix also changes the markers they parse).
+retired (the `__MARK__` prefix also changes the markers they parse).
 `tools/pbs_usage.py` stays until the CLI absorbs it; reading job IDs from
 `telemetry.db` instead of submit-script names is a small optional change.
 
 ## Open questions
 
-1. **GNU `time` in the containers.** Needs checking on the SBND and ICARUS
-   images (and SPINE's).
-2. **SPINE hook set.** Which markers make sense for `SPINE_TEMPLATE`?
-3. **Repeated markers.** "Last occurrence wins" fits the container retry
-   loop; is there a case where the first occurrence (or all of them) matters?
-4. **Deferred, not on this branch:** `set -e` in `CMD_TEMPLATE_CONTAINER`
+1. **Verify on Aurora** that peak RSS measured around `singularity run`
+   reflects the contained lar processes.
+2. **Repeated marks.** "Last occurrence wins" fits the container retry loop;
+   is there a case where the first occurrence (or all of them) matters?
+3. **Deferred, not on this branch:** `set -e` in `CMD_TEMPLATE_CONTAINER`
    is active when `singularity run` is called inside the retry loop, so a
    failing run likely exits the script before `exit_code=$?` and the retry on
    exit code 255 never happens.
