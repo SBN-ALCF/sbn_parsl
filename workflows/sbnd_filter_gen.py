@@ -36,6 +36,32 @@ from sbn_parsl.utils import get_subrun_dir, get_caf_dir
 
 FILTER = StageType("filter")
 
+# Most filters one node may run at once. Each running filter holds ~7-10 GiB of
+# art temp output in node-local /tmp (lar --tmpdir=/tmp, a 515 GiB tmpfs on
+# Aurora), and the interchange hands a node its whole free capacity from the
+# front of the priority queue in one go, so a backlog of runnable filters (e.g.
+# on a restart) lands ~100 per node and fills /tmp. A module constant rather
+# than a setting: anything under [workflow] is part of the science hash, and
+# changing it would orphan the cache.
+MAX_FILTERS_PER_NODE = 40
+
+
+def filter_slot_lock(workflow_id: int) -> str:
+    """
+    Per-node lock file a filter must hold while lar runs.
+
+    flock on one of MAX_FILTERS_PER_NODE files caps concurrent filters on a
+    node. The slot is fixed per workflow, not searched for at run time,
+    because the command is pasted into an unquoted heredoc (and an echo) in the
+    job template, where shell variables and substitutions would be expanded
+    outside the container. Consecutive workflow IDs -- how a backlog arrives --
+    map to different slots; two unrelated filters that happen to share a slot
+    on the same node run one after the other. The lock is released when lar
+    exits, however it exits.
+    """
+    return f"/tmp/sbn_filter_slot.{workflow_id % MAX_FILTERS_PER_NODE}"
+
+
 STAGE_ORDER = [
     DefaultStageTypes.GEN,
     FILTER,
@@ -81,7 +107,9 @@ def build_larsoft_cmd_filter(context: RunContext, streams) -> str:
     return "\n".join(
         [
             f"mkdir -p {tfile.parent}",
-            f"lar -c {context.fcl} {input_args} {output_args} --nevts=-1{nskip} -T {tfile} --tmpdir=/tmp"
+            # flock waits for this workflow's slot, see filter_slot_lock
+            f"flock {filter_slot_lock(context.stage.workflow_id)}"
+            f" lar -c {context.fcl} {input_args} {output_args} --nevts=-1{nskip} -T {tfile} --tmpdir=/tmp"
             f" && touch {context.output_file} && {rm_inputs}",
         ]
     )
