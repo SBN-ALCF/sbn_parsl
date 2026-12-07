@@ -4,7 +4,6 @@
 
 import sys
 import json
-import pathlib
 import functools
 
 from sbn_parsl.workflow import (
@@ -41,7 +40,7 @@ class CAFFromGenExecutor(LArSoftExecutor):
         s = Stage(DefaultStageTypes.RECO1)
         s.runfunc = self.runfunc
         workflow.add_final_stage(s)
-        s.run_dir = get_subrun_dir(self.output_dir, iteration)
+        s.run_dir = self.get_run_dir(iteration)
 
         return workflow
 
@@ -51,7 +50,7 @@ class CAFFromGenExecutor(LArSoftExecutor):
         s = Stage(DefaultStageTypes.CAF)
         s.runfunc = self.runfunc
         workflow.add_final_stage(s)
-        s.run_dir = get_caf_dir(self.output_dir, iteration)
+        s.run_dir = self.get_caf_dir(iteration)
 
         for i in range(self.subruns_per_caf):
             inst = iteration * self.subruns_per_caf + i
@@ -61,24 +60,9 @@ class CAFFromGenExecutor(LArSoftExecutor):
             s.add_parents(s2)
 
             # each reco2 file will have its own directory
-            s2.run_dir = get_subrun_dir(self.output_dir, inst)
+            s2.run_dir = self.get_run_dir(inst)
 
         return workflow
-
-
-def get_subrun_dir(prefix: pathlib.Path, subrun: int):
-    """Returns a path with directory structure like XXXX00/XXXXXX"""
-    return (
-        prefix
-        / f"{(subrun // 1000):06d}"
-        / f"{(subrun // 100):06d}"
-        / f"subrun_{subrun:06d}"
-    )
-
-
-def get_caf_dir(prefix: pathlib.Path, subrun: int):
-    """Returns a path with directory structure like XXXX00/caf/XXXXXX"""
-    return prefix / f"{(subrun // 1000):06d}" / "caf" / f"subrun_{subrun:06d}"
 
 
 if __name__ == "__main__":

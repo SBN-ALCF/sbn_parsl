@@ -43,6 +43,8 @@ from parsl.executors.high_throughput.errors import ManagerLost as ManagerLostErr
 
 from sbn_parsl.config import Config
 from sbn_parsl.progress import ProgressTracker
+from sbn_parsl.telemetry import NullTelemetry, Telemetry
+from sbn_parsl.utils import get_subrun_dir, get_caf_dir
 
 
 @dataclass
@@ -920,6 +922,10 @@ class WorkflowExecutor:
         max_futures: The maximum number of concurrent futures allowed.
     """
 
+    # off unless __init__ starts it (also covers executors built without
+    # __init__, as some tests do)
+    telemetry = NullTelemetry()
+
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self.run_opts = cfg.run
@@ -983,6 +989,10 @@ class WorkflowExecutor:
             totals=lambda: (self._success_counter, self._fail_counter),
         )
         self.progress.start()
+
+        # campaign telemetry (runinfo/telemetry.db, see sbn_parsl.telemetry)
+        self.telemetry = Telemetry.start(self.runinfo_dir, cfg)
+        self.progress.sink = self.telemetry.record_progress
 
         # file tracking with sqlite
         self._db_update_thread = threading.Thread(
@@ -1302,17 +1312,29 @@ class LArSoftExecutor(WorkflowExecutor):
         self.fcls = cfg.workflow.fcls
         self.dry_run = False
 
-    def get_run_dir(self, iteration: int) -> pathlib.Path:
-        """Default directory structure for standard subruns."""
-        from sbn_parsl.utils import get_subrun_dir
+    @property
+    def work_dir(self) -> pathlib.Path:
+        """
+        Root of every task run directory (the task's cwd, where LArSoft's
+        scratch files and the task's .out/.err land), kept apart from the
+        stage output directories: <output>/work.
+        """
+        return self.output_dir / "work"
 
-        return get_subrun_dir(self.output_dir, iteration)
+    def get_run_dir(self, iteration: int, ns: Optional[str] = None) -> pathlib.Path:
+        """
+        Run directory for a subrun: work/[ns/]XXXXXX/XXXXXX/subrun_XXXXXX.
 
-    def get_caf_dir(self, iteration: int) -> pathlib.Path:
-        """Default directory structure for CAF outputs."""
-        from sbn_parsl.utils import get_caf_dir
+        ns separates parallel branches of one workflow that would otherwise
+        share a subrun's directory, e.g. a filter stream or a detector
+        variation. Workflows should always come through here (or
+        get_caf_dir) rather than build run directories themselves.
+        """
+        return get_subrun_dir(self.work_dir / ns if ns else self.work_dir, iteration)
 
-        return get_caf_dir(self.output_dir, iteration)
+    def get_caf_dir(self, iteration: int, ns: Optional[str] = None) -> pathlib.Path:
+        """Run directory for a CAF task: work/[ns/]XXXXXX/caf/subrun_XXXXXX."""
+        return get_caf_dir(self.work_dir / ns if ns else self.work_dir, iteration)
 
     def file_generator(self):
         if self.run_opts.file_list:
@@ -1472,6 +1494,7 @@ class LArSoftExecutor(WorkflowExecutor):
         self.progress.stop()
         self._db_worker_stop.set()
         self._db_update_thread.join()
+        self.telemetry.close("complete")
         print("Done")
         if not self.dry_run:
             print(f"(submitted/skipped) = ({self._stage_counter}/{self._skip_counter})")
@@ -1565,6 +1588,7 @@ class LArSoftExecutor(WorkflowExecutor):
                         batch_ok[stage_type] += 1
                         self.progress.record(stage_type, success=True)
                     except Exception as e:
+                        self.telemetry.task_failed(f, e)
                         if not isinstance(e, ManagerLostError):
                             print(f"[FAILED] task {f.tid} {f.filepath} ({e})")
                             db_stage_batch.append((stage_id, 1))

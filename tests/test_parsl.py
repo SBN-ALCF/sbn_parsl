@@ -500,9 +500,10 @@ def test_worker_init_monitor_cmd():
     assert 'mkdir -p test_output/runinfo/cmd&&cd test_output/runinfo/cmd' in p_worker_init
     assert 'pgrep -f "lar_mon.sh"' in p_worker_init
     assert 'lar_mon_startup.log' in p_worker_init
-    assert 'PARSL_RUN_NUM=""' in p_worker_init
-    assert 'mkdir -p "$PARSL_RUN_NUM" && cd "$PARSL_RUN_NUM"' in p_worker_init
-    assert 'cd ..' in p_worker_init
+    # node_mon_<host>.jsonl lands next to the task telemetry of the same job
+    assert 'SBN_MON_DIR="test_output/runinfo/telemetry/${PBS_JOBID:-nojob}"' in p_worker_init
+    assert 'mkdir -p "$SBN_MON_DIR" && cd "$SBN_MON_DIR"' in p_worker_init
+    assert p_worker_init.endswith('cd test_output/runinfo/cmd')
 
     # 3. Verify executor's launch_cmd does NOT contain the monitoring command anymore
     with patch('sbn_parsl.parsl_setup.address_by_interface', return_value='127.0.0.1'):

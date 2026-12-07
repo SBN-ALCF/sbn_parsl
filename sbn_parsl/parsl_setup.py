@@ -135,17 +135,13 @@ def create_provider_by_hostname(cfg: Config, local: bool = False):
     if cfg.site.monitor_cmd:
         cmd_base = cfg.site.monitor_cmd.split()[0]
         cmd_name = pathlib.Path(cmd_base).name
-        monitor_setup = (
-            'PARSL_RUN_NUM="" && '
-            'for run_dir in ../[0-9][0-9][0-9]; do '
-            'if [ -d "$run_dir" ]; then '
-            'PARSL_RUN_NUM=$(basename "$run_dir"); '
-            'fi; '
-            'done'
-        )
+        # node_mon_<host>.jsonl goes next to the task telemetry of the same
+        # PBS job: runinfo/telemetry/<pbs_jobid>/ (sbn_parsl.task_telemetry
+        # uses the same "nojob" fallback)
+        mon_dir = pathlib.Path(run_dir) / "runinfo" / "telemetry"
         monitor_cmd = (
-            f'{monitor_setup} && '
-            f'if [ -n "$PARSL_RUN_NUM" ]; then mkdir -p "$PARSL_RUN_NUM" && cd "$PARSL_RUN_NUM"; fi && '
+            f'SBN_MON_DIR="{mon_dir}/${{PBS_JOBID:-nojob}}" && '
+            'mkdir -p "$SBN_MON_DIR" && cd "$SBN_MON_DIR" && '
             f'if ! pgrep -f "{cmd_name}" >/dev/null 2>&1; then '
             'NUM_NODES="$PBS_NUM_NODES" && '
             'if [ -z "$NUM_NODES" ] && [ -f "$PBS_NODEFILE" ]; then NUM_NODES=$(sort -u "$PBS_NODEFILE" | wc -l); fi && '
@@ -155,7 +151,7 @@ def create_provider_by_hostname(cfg: Config, local: bool = False):
             f'{cfg.site.monitor_cmd} > lar_mon_startup.log 2>&1 </dev/null & '
             'fi; '
             f'fi && '
-            f'if [ -n "$PARSL_RUN_NUM" ]; then cd ..; fi'
+            f'cd {rundir_path}'
         )
 
     provider_worker_init = [cwd_cmd, worker_init, "export PATH=/opt/cray/pals/1.4/bin:${PATH}"]

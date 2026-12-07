@@ -3,9 +3,10 @@ Progress reporting for the workflow executor.
 
 Two layers:
 
-- Read-only views of parsl's own state (live executors, outstanding tasks,
-  connected workers, launched tasks by stage type). These reach into
-  semi-private parsl internals -- dfk.executors, task_record["status"], the
+- Read-only views of parsl's own state (live executors, the invocation
+  number, outstanding tasks, connected workers, launched tasks by stage
+  type). These reach into semi-private parsl internals -- dfk.executors,
+  dfk.run_dir, task_record["status"], the
   HTEX outstanding/connected_workers accessors -- and are the place to check
   when the pinned parsl version changes. They never modify parsl; the DFK
   monkeypatches live in dfk_hacks.
@@ -15,6 +16,7 @@ Two layers:
   with the executor's per-batch SUCCESS/FAILED line and end-of-run summary.
 """
 
+import pathlib
 import threading
 from collections import Counter
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -37,6 +39,21 @@ def live_executors() -> List[Any]:
         for label, ex in getattr(dfk, "executors", {}).items()
         if not label.startswith("_")
     ]
+
+
+def invocation_number() -> Optional[int]:
+    """
+    This invocation's number, from parsl's run_dir (runinfo/NNN), or None when
+    parsl is not loaded (dry runs, tests).
+    """
+    try:
+        run_dir = parsl.dfk().run_dir
+    except Exception:
+        return None
+    try:
+        return int(pathlib.Path(run_dir).name)
+    except (TypeError, ValueError):
+        return 0
 
 
 def read_attr(executor, name):
@@ -195,6 +212,10 @@ class ProgressTracker:
         self.interval = interval
         # sample the interchange for its worker count every Nth tick; 0 disables
         self.worker_interval = worker_interval
+        # optional receiver of each sample, e.g. Telemetry.record_progress:
+        # sink(rows, outstanding, connected_workers) with rows of
+        # (stage_type, launched, ok_total, failed_total)
+        self.sink: Optional[Callable] = None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, daemon=True)
 
@@ -237,9 +258,11 @@ class ProgressTracker:
         # snapshots: the main thread updates these counters while we read them
         ranks = dict(self.type_rank)
         ok_by_type = dict(self.success_by_type)
+        fail_by_type = dict(self.fail_by_type)
+        launched = launched_by_type(self.futures)
 
         runnable_str = f"runnable={runnable}"
-        by_type = format_by_type(launched_by_type(self.futures), ranks)
+        by_type = format_by_type(launched, ranks)
         if by_type:
             runnable_str += f" ({by_type})"
         parts = [f"submitted={submitted}", runnable_str]
@@ -269,6 +292,7 @@ class ProgressTracker:
             )
         print(line)
 
+        workers = None
         if with_workers:
             workers = connected_workers(executors)
             if workers is not None:
@@ -276,6 +300,14 @@ class ProgressTracker:
                     f"Progress: connected_workers={workers}"
                     f" (requested {self.slot_estimate})"
                 )
+
+        if self.sink is not None:
+            names = set(ranks) | set(launched) | set(ok_by_type) | set(fail_by_type)
+            rows = [
+                (n, launched.get(n, 0), ok_by_type.get(n, 0), fail_by_type.get(n, 0))
+                for n in sorted(names, key=lambda n: (ranks.get(n, float("inf")), n))
+            ]
+            self.sink(rows, runnable, workers)
 
     def _loop(self) -> None:
         """

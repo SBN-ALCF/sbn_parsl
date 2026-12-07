@@ -4,7 +4,6 @@
 
 import sys
 import json
-import pathlib
 import functools
 from typing import Dict, List
 
@@ -54,14 +53,14 @@ class CAFFromGenExecutor(LArSoftExecutor):
         runfunc_ = self.runfunc
         s_cv = Stage(DefaultStageTypes.CAF)
         s_cv.runfunc = self.runfunc
-        s_cv.run_dir = get_caf_dir(self.output_dir, iteration) / 'cv'
+        s_cv.run_dir = self.get_caf_dir(iteration) / 'cv'
         workflow.add_final_stage(s_cv)
 
         var_cafs = {}
         for var in self.vars:
             s_var = Stage(DefaultStageTypes.CAF, fcl=self.var_fcls[var]['caf'])
             s_var.runfunc = self.var_runfuncs[var]
-            s_var.run_dir = get_caf_dir(self.output_dir, iteration) / var
+            s_var.run_dir = self.get_caf_dir(iteration) / var
             workflow.add_final_stage(s_var)
             var_cafs[var] = s_var
 
@@ -83,7 +82,7 @@ class CAFFromGenExecutor(LArSoftExecutor):
             s_reco2.combine = True
 
             # each workflow will have its own directory
-            s_reco2.run_dir = get_subrun_dir(self.output_dir, inst) / 'cv'
+            s_reco2.run_dir = self.get_run_dir(inst) / 'cv'
 
             for var in self.vars:
                 s_reco2_var = Stage(DefaultStageTypes.RECO2, fcl=self.var_fcls[var]['reco2'])
@@ -103,19 +102,11 @@ class CAFFromGenExecutor(LArSoftExecutor):
                 s_reco2_var.combine = True
 
                 # each workflow will have its own directory
-                s_reco2_var.run_dir = get_subrun_dir(self.output_dir, inst) / var
+                s_reco2_var.run_dir = self.get_run_dir(inst) / var
 
 
         return workflow
 
-
-def get_subrun_dir(prefix: pathlib.Path, subrun: int):
-    """Returns a path with directory structure like XXXX00/XXXXXX"""
-    return prefix / f"{(subrun//1000):06d}" / f"{(subrun//100):06d}" / f"subrun_{subrun:06d}"
-
-def get_caf_dir(prefix: pathlib.Path, subrun: int):
-    """Returns a path with directory structure like XXXX00/caf/XXXXXX"""
-    return prefix / f"{(subrun//1000):06d}" / 'caf' / f"subrun_{subrun:06d}"
 
 if __name__ == '__main__':
     entry_point(sys.argv, CAFFromGenExecutor)

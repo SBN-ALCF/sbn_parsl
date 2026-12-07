@@ -385,7 +385,13 @@ def entry_point(argv, wfe_class):
     with parsl.load(parsl_config) as dfk:
         apply_hacks(dfk)
         wfe = wfe_class(cfg)
-        wfe.execute(cycle)
+        try:
+            wfe.execute(cycle)
+        except BaseException as e:
+            # execute() closes telemetry itself on success; record why it
+            # didn't get there (a SIGKILL never reaches this, by design)
+            wfe.telemetry.close(f"error: {type(e).__name__}")
+            raise
 
 
 # when submitting with local provider, we call qsub directly on this script

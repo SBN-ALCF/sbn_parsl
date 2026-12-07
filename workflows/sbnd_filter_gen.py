@@ -31,7 +31,6 @@ from sbn_parsl.experiments.sbnd import mc_runfunc_sbnd, build_modify_fcl_cmd_sbn
 from sbn_parsl.app import entry_point
 from sbn_parsl.metadata import MetadataGenerator
 from sbn_parsl.config import Config
-from sbn_parsl.utils import get_subrun_dir, get_caf_dir
 
 
 FILTER = StageType("filter")
@@ -222,14 +221,12 @@ class FilterGenExecutor(LArSoftExecutor):
         s_filter.run_dir = self.get_run_dir(iteration)
 
         for stream in self.streams:
-            stream_dir = self.output_dir / stream
-
             s_caf = Stage(DefaultStageTypes.CAF)
             s_caf.runfunc = self.stream_runfuncs[stream]
-            s_caf.run_dir = get_caf_dir(stream_dir, iteration)
+            s_caf.run_dir = self.get_caf_dir(iteration, ns=stream)
 
             s_reco2 = Stage(DefaultStageTypes.RECO2)
-            s_reco2.run_dir = get_subrun_dir(stream_dir, iteration)
+            s_reco2.run_dir = self.get_run_dir(iteration, ns=stream)
             s_reco1 = Stage(DefaultStageTypes.RECO1)
             s_detsim = Stage(DefaultStageTypes.DETSIM)
             s_g4 = Stage(DefaultStageTypes.G4)

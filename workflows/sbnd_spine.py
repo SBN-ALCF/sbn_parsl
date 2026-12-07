@@ -13,7 +13,7 @@ from parsl.app.app import bash_app
 from parsl.data_provider.files import File
 
 from sbn_parsl.workflow import Stage, Workflow, LArSoftExecutor, DefaultStageTypes
-from sbn_parsl.templates import SPINE_TEMPLATE
+from sbn_parsl.templates import SPINE_TEMPLATE, TELEMETRY_DEFAULTS
 from sbn_parsl.components import _transfer_ids
 from sbn_parsl.app import entry_point
 from sbn_parsl.config import Config
@@ -49,6 +49,8 @@ def fcl_future(
     outputs=[],
     pre_job_hook="",
     post_job_hook="",
+    rootdir="",
+    telemetry={},
 ):
     """Return formatted bash script which produces each future when executed."""
     return template.format(
@@ -58,6 +60,8 @@ def fcl_future(
         output=outputs[0],
         pre_job_hook=pre_job_hook,
         post_job_hook=post_job_hook,
+        rootdir=rootdir,
+        **{**TELEMETRY_DEFAULTS, **telemetry},
     )
 
 
@@ -106,6 +110,8 @@ def runfunc(self, fcl, input_files, run_dir, iteration, executor):
         spine_opts=executor.spine_opts,
         inputs=[input_str],
         outputs=[File(str(output_filepath))],
+        rootdir=str(executor.output_dir),
+        telemetry=executor.telemetry.task_args(self, run_dir / "spine.out"),
     )
 
     _transfer_ids(self, future.outputs[0])

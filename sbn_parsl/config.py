@@ -194,6 +194,11 @@ class RunConfig:
     # re-running them would cost more than the stats.
     check_existing_outputs: bool = False
 
+    # Campaign telemetry: runinfo/telemetry.db plus per-task JSONL under
+    # runinfo/telemetry (see docs/design/telemetry.md). Not part of the
+    # science hash.
+    telemetry: bool = True
+
 
 @dataclass
 class Config:

@@ -85,22 +85,12 @@ class Reco2FromGenExecutor(LArSoftExecutor):
             yield f
 
     def setup_single_workflow(self, iteration: int, input_files=None, last_file=None):
-        var_dirs = {}
-        for var in self.variations:
-            var_dirs[var] = self.output_dir / var
-
         workflow = Workflow(self.stage_order, default_fcls=self.default_fcls)
         # CAF for each variation
         var_caf_stages = {}
         for var in self.variations:
             svar = Stage(DefaultStageTypes.CAF, stage_order=self.var_stage_order)
-            svar.run_dir = self.get_caf_dir(
-                iteration
-            )  # Note: this might need adjustment if var_dirs is used
-            # Restore specific var_dir handling:
-            from sbn_parsl.utils import get_caf_dir
-
-            svar.run_dir = get_caf_dir(var_dirs[var], iteration)
+            svar.run_dir = self.get_caf_dir(iteration, ns=var)
 
             svar.runfunc = self.runfuncs[var]
             var_caf_stages[var] = svar
@@ -114,10 +104,7 @@ class Reco2FromGenExecutor(LArSoftExecutor):
                     DefaultStageTypes.RECO2, stage_order=self.var_stage_order
                 )
                 svar_reco2.runfunc = self.runfuncs_no_meta[var]
-
-                from sbn_parsl.utils import get_subrun_dir
-
-                svar_reco2.run_dir = get_subrun_dir(var_dirs[var], inst)
+                svar_reco2.run_dir = self.get_run_dir(inst, ns=var)
 
                 svar_reco1 = Stage(
                     DefaultStageTypes.RECO1, stage_order=self.var_stage_order

@@ -26,6 +26,7 @@ from sbn_parsl.metadata import MetadataGenerator
 from sbn_parsl.config import Config, LArSoftConfig
 
 from sbn_parsl.utils import hash_name
+from sbn_parsl.templates import TELEMETRY_DEFAULTS
 
 
 @bash_app(cache=False)
@@ -41,7 +42,8 @@ def fcl_future(
     pre_job_hook="",
     post_job_hook="",
     parsl_resource_specification={},
-    rootdir=""
+    rootdir="",
+    telemetry={},
 ):
     """Return formatted bash script which produces each future when executed."""
     return template.format(
@@ -53,7 +55,8 @@ def fcl_future(
         **larsoft_opts,
         pre_job_hook=pre_job_hook,
         post_job_hook=post_job_hook,
-        rootdir=rootdir
+        rootdir=rootdir,
+        **{**TELEMETRY_DEFAULTS, **telemetry},
     )
 
 
@@ -154,7 +157,7 @@ def output_filepath_generic(
 output_filepath = functools.partial(output_filepath_generic, is_mc=True, use_label=True)
 
 
-# Per-task node-local buffer created by the templates (LOCAL_BUFFER_INIT). The
+# Per-task node-local buffer created by the templates (JOB_PRE). The
 # variable is expanded by the task's host shell, including inside the
 # container heredoc, so these paths can go straight into commands and fcls.
 LOCAL_BUFFER = pathlib.PurePosixPath("$SBN_LOCAL_BUFFER")
@@ -543,7 +546,8 @@ def larsoft_runfunc(
         outputs=[File(str(context.output_file))],
         pre_job_hook=mg_cmd,
         parsl_resource_specification=resource_spec,
-        rootdir=str(context.cfg.run.output)
+        rootdir=str(context.cfg.run.output),
+        telemetry=executor.telemetry.task_args(self, stdout),
     )
 
     _transfer_ids(self, future.outputs[0])
