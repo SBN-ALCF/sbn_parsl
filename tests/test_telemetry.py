@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -108,6 +109,31 @@ sbn_timed {PY} -c 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'
     r = _run(tmp_path, _script(tmp_path, body))
     assert r.returncode == 137
     assert _lines(tmp_path)[1]["rc"] == 137
+
+
+@pytest.mark.parametrize("payload", ["sleep 30", "sbn_timed sleep 30"])
+def test_killed_at_walltime_is_not_a_success(tmp_path, payload):
+    """PBS signals the whole job at walltime: the end line must say 143, not 0."""
+    (tmp_path / "run").mkdir()
+    env = dict(os.environ, PBS_JOBID="123.pbs")
+    env.pop("SBN_TASKS_JSONL", None)
+    body = f"set -e\n{mark('EXE')}\n{payload}\n{mark('CLEAN')}\n"
+    proc = subprocess.Popen(["bash", "-c", _script(tmp_path, body)], cwd=tmp_path / "run",
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            start_new_session=True)
+    tlm_file = tmp_path / "run" / "x.tlm"
+    deadline = time.time() + 10
+    while "__MARK__EXE" not in (tlm_file.read_text() if tlm_file.exists() else ""):
+        assert time.time() < deadline, "task never reached EXE"
+        time.sleep(0.05)
+    time.sleep(0.3)
+    os.killpg(proc.pid, signal.SIGTERM)
+    proc.wait(timeout=10)
+    assert proc.returncode == 143
+    _, end = _lines(tmp_path)
+    assert end["rc"] == 143
+    assert list(end["ph"]) == ["EXE", "END"]
+    assert "out" not in end
 
 
 def test_escaped_mark_inside_a_heredoc_shell(tmp_path):
@@ -405,6 +431,20 @@ def test_task_failed_classifies_parsl_errors(tmp_path):
     assert db.execute("SELECT workflow_id, stage_path, kind FROM failures ORDER BY rowid"
                       ).fetchall() == [(5, "0_1", "dep_fail"), (5, "0_1", "manager_lost"),
                                        (5, "0_1", "exception")]
+
+
+def test_one_errors_row_per_kind_of_failure(tmp_path):
+    db = TelemetryDB(tmp_path / "telemetry.db")
+    ids = {db.error_id(f"DependencyError: Dependency failure for task {n}. The representative "
+                       f"cause is via DataFuture from task {n - 90}") for n in range(800, 900)}
+    lost = {db.error_id(f"ManagerLost: Task failure due to loss of manager {m} "
+                        "on host x4310c5s2b0n0")
+            for m in ("2fdc616ff9a4", "8e01bb2c77d0")}
+    other_host = db.error_id("ManagerLost: Task failure due to loss of manager 2fdc616ff9a4 "
+                             "on host x4502c7s3b0n0")
+    assert len(ids) == 1 and len(lost) == 1 and other_host not in lost
+    assert db.conn.execute("SELECT text FROM errors WHERE id = ?", (lost.pop(),)).fetchone() == (
+        "ManagerLost: Task failure due to loss of manager N on host x4310c5s2b0n0",)
 
 
 # --- the recipe in templates' module docstring -----------------------------------------

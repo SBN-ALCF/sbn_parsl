@@ -144,6 +144,11 @@ sbn_exit() (
 {mark('START', host=True)}
 "$SBN_PYTHON" "$SBN_TLM_HELPER" start
 trap 'sbn_exit $?' EXIT
+# a signal (PBS sends SIGTERM at walltime) exits with 128+N, so the EXIT trap
+# records the kill rather than the status of the last command that finished
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export SBN_LOCAL_BUFFER=$(mktemp -d /tmp/sbn_local_buffer.XXXXXX)
 echo "Job starting!"
 pwd

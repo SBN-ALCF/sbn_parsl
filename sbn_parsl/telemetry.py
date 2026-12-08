@@ -47,6 +47,8 @@ from sbn_parsl.validation import parse_walltime_to_seconds
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stage_types (id INTEGER PRIMARY KEY, name TEXT UNIQUE);
+-- distinct error texts, with numbers and hex ids replaced by N so that one kind
+-- of failure is one row (TelemetryDB.error_id)
 CREATE TABLE IF NOT EXISTS errors      (id INTEGER PRIMARY KEY, hash BLOB UNIQUE, text TEXT);
 
 -- one row per driver start (runinfo/NNN)
@@ -169,6 +171,10 @@ _PRAGMAS = (
 
 ERROR_TEXT_MAX = 2000
 
+# parsl task numbers, manager ids, ...: any token of hex digits with a digit in
+# it. Hostnames like x4310c5s2b0n0 have other letters, so they are kept.
+_VARYING = re.compile(r"\b[0-9a-f]*[0-9][0-9a-f]*\b")
+
 
 # --- the database ---------------------------------------------------------------
 
@@ -206,7 +212,8 @@ class TelemetryDB:
         return sid
 
     def error_id(self, text: str) -> int:
-        text = text[:ERROR_TEXT_MAX]
+        """Row of `text` in errors, after replacing what varies per task by N."""
+        text = _VARYING.sub("N", text)[:ERROR_TEXT_MAX]
         h = hashlib.sha256(text.encode("utf-8", "replace")).digest()
         self.conn.execute("INSERT OR IGNORE INTO errors (hash, text) VALUES (?, ?)", (h, text))
         return self.conn.execute("SELECT id FROM errors WHERE hash = ?", (h,)).fetchone()[0]
