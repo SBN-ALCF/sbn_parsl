@@ -117,8 +117,13 @@ CREATE TABLE IF NOT EXISTS outputs (
   PRIMARY KEY (workflow_id, stage_path, file)
 ) WITHOUT ROWID;
 
--- read position in each task JSONL file, relative to runinfo/telemetry
-CREATE TABLE IF NOT EXISTS jsonl_offsets (path TEXT PRIMARY KEY, offset INTEGER);
+-- read position in each task JSONL file, relative to runinfo/telemetry; done
+-- files (fully read, from a job that is over) are not looked at again
+CREATE TABLE IF NOT EXISTS jsonl_offsets (
+  path   TEXT PRIMARY KEY,
+  offset INTEGER,
+  done   INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE VIEW IF NOT EXISTS v_invocations AS
   SELECT id, pbs_jobid, host, started,
@@ -171,6 +176,15 @@ _PRAGMAS = (
 
 ERROR_TEXT_MAX = 2000
 
+# a task JSONL file of a job that is not this invocation's counts as finished
+# once it is fully read and has not changed for this long (covers a previous
+# invocation's workers still writing their last end lines)
+DONE_AFTER_S = 600
+
+# rows per ingest transaction: one commit per pass, not one per file, but a
+# large backlog (standalone ingest after a long run) still commits as it goes
+INGEST_BATCH_ROWS = 100_000
+
 # parsl task numbers, manager ids, ...: any token of hex digits with a digit in
 # it. Hostnames like x4310c5s2b0n0 have other letters, so they are kept.
 _VARYING = re.compile(r"\b[0-9a-f]*[0-9][0-9a-f]*\b")
@@ -194,6 +208,10 @@ class TelemetryDB:
         for pragma in _PRAGMAS:
             self.conn.execute(pragma)
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(jsonl_offsets)")}
+        if "done" not in cols:
+            self.conn.execute(
+                "ALTER TABLE jsonl_offsets ADD COLUMN done INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
         self._types: Dict[str, int] = {}
 
@@ -272,43 +290,93 @@ class TelemetryDB:
 
     # --- task JSONL
 
-    def ingest(self, telemetry_dir) -> int:
+    def ingest(self, telemetry_dir, live_jobs: Iterable[str] = (), full: bool = False,
+               now: Optional[float] = None) -> int:
         """
-        Fold new complete lines of every tasks_*.jsonl into `outputs`.
+        Fold new complete lines of the tasks_*.jsonl files into `outputs`.
 
         One `outputs` row per `out` entry of each successful end line, keyed
         by (workflow_id, stage_path, file), so a stage that ran twice
         (finished just before a kill, then re-run because the cache never
-        heard) is counted once. Rows and the file's new offset are committed
-        in one transaction per file, so an interrupted ingest neither loses
-        nor double-counts anything. Files whose size equals the stored offset
-        are skipped after a stat. Returns the number of rows upserted.
+        heard) is counted once. A file's rows and its new offset are always
+        committed in the same transaction, so an interrupted ingest neither
+        loses nor double-counts anything.
+
+        Cost per pass, for campaigns of many jobs: a file is marked done once
+        it is fully read, idle for DONE_AFTER_S, and not from one of
+        `live_jobs` (job directory names, i.e. PBS job ids); a job directory
+        whose files are all done is not even listed again. full=True looks at
+        every file regardless (the final pass at close, standalone ingest).
+        Files whose size equals the stored offset cost one stat. All new rows
+        go in one transaction per INGEST_BATCH_ROWS. Returns the number of
+        rows upserted.
         """
         telemetry_dir = pathlib.Path(telemetry_dir)
-        offsets = dict(self.conn.execute("SELECT path, offset FROM jsonl_offsets"))
+        now = time.time() if now is None else now
+        live = set(live_jobs)
+        state = {path: (offset, bool(done)) for path, offset, done in
+                 self.conn.execute("SELECT path, offset, done FROM jsonl_offsets")}
+        done_dirs = self._done_dirs(state, full)
+
+        batch: List[tuple] = []         # outputs rows
+        marks: List[tuple] = []         # (path, offset, done) for jsonl_offsets
         total = 0
-        for path in sorted(telemetry_dir.glob("*/tasks_*.jsonl")):
-            key = str(path.relative_to(telemetry_dir))
-            offset = offsets.get(key, 0)
-            try:
-                if path.stat().st_size <= offset:
-                    continue
-                with open(path, "rb") as f:
-                    f.seek(offset)
-                    data = f.read()
-            except OSError:
-                continue
-            complete = data[: data.rfind(b"\n") + 1]  # never a half-written line
-            if not complete:
-                continue
+
+        def commit():
             with self.conn:
-                rows = self._output_rows(complete)
                 self.conn.executemany(
-                    "INSERT OR REPLACE INTO outputs VALUES (?,?,?,?,?,?,?,?,?)", rows)
-                self.conn.execute("INSERT OR REPLACE INTO jsonl_offsets VALUES (?, ?)",
-                                  (key, offset + len(complete)))
-            total += len(rows)
+                    "INSERT OR REPLACE INTO outputs VALUES (?,?,?,?,?,?,?,?,?)", batch)
+                self.conn.executemany("INSERT OR REPLACE INTO jsonl_offsets VALUES (?, ?, ?)",
+                                      marks)
+            batch.clear()
+            marks.clear()
+
+        try:
+            job_dirs = sorted(d for d in telemetry_dir.iterdir() if d.is_dir())
+        except OSError:
+            return 0
+        for job_dir in job_dirs:
+            if job_dir.name in done_dirs:
+                continue
+            for path in sorted(job_dir.glob("tasks_*.jsonl")):
+                key = f"{job_dir.name}/{path.name}"
+                offset, done = state.get(key, (0, False))
+                if done and not full:
+                    continue
+                try:
+                    st = path.stat()
+                    data = b""
+                    if st.st_size > offset:
+                        with open(path, "rb") as f:
+                            f.seek(offset)
+                            data = f.read()
+                except OSError:
+                    continue
+                complete = data[: data.rfind(b"\n") + 1]  # never a half-written line
+                new_offset = offset + len(complete)
+                finished = (job_dir.name not in live and new_offset == st.st_size
+                            and now - st.st_mtime >= DONE_AFTER_S)
+                if not complete and finished == done:
+                    continue
+                rows = self._output_rows(complete) if complete else []
+                batch.extend(rows)
+                marks.append((key, new_offset, int(finished)))
+                total += len(rows)
+                if len(batch) >= INGEST_BATCH_ROWS:
+                    commit()
+        if batch or marks:
+            commit()
         return total
+
+    def _done_dirs(self, state, full: bool) -> set:
+        """Job directories none of whose known files is still being read."""
+        if full:
+            return set()
+        by_dir: Dict[str, bool] = {}
+        for path, (_, done) in state.items():
+            d = path.partition("/")[0]
+            by_dir[d] = by_dir.get(d, True) and done
+        return {d for d, all_done in by_dir.items() if all_done}
 
     def _output_rows(self, lines: bytes) -> List[tuple]:
         rows = []
@@ -619,7 +687,10 @@ class Telemetry:
                     self.db.heartbeat(self.invocation, int(now))
                     last_beat = now
                 if stopping or now - last_ingest >= self.ingest_interval:
-                    self.db.ingest(self.dir)
+                    # this invocation's jobs (and "nojob", runs without PBS) are
+                    # never marked done; the last pass reads everything
+                    self.db.ingest(self.dir, live_jobs=self._blocks_seen | {"nojob"},
+                                   full=stopping)
                     last_ingest = now
             except Exception as e:  # telemetry must never take the run down
                 print(f"Telemetry error (ignored): {type(e).__name__}: {e}")
@@ -706,7 +777,7 @@ def main(argv=None) -> int:
 
     runinfo = _runinfo(args.path)
     db = TelemetryDB(runinfo / "telemetry.db")
-    n = db.ingest(runinfo / "telemetry")
+    n = db.ingest(runinfo / "telemetry", full=True)
     db.close()
     print(f"ingested {n} output rows into {db.path}")
     return 0

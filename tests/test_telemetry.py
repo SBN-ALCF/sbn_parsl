@@ -259,6 +259,79 @@ def test_ingest_dedupes_reruns_and_tracks_offsets(tmp_path):
     assert db.conn.execute("SELECT files FROM v_output_totals").fetchone() == (3,)
 
 
+def _age(path, seconds):
+    t = time.time() - seconds
+    os.utime(path, (t, t))
+
+
+def _out(name):
+    return [{"f": name, "b": 1, "nev": 1, "pot": 1.0}]
+
+
+def test_finished_job_dirs_are_skipped_until_a_full_pass(tmp_path):
+    tdir = tmp_path / "telemetry"
+    old = tdir / "100.pbs" / "tasks_a.jsonl"
+    cur = tdir / "200.pbs" / "tasks_b.jsonl"
+    _write_jsonl(old, [_end(1, "0", "gen", 1, out=_out("gen-1.root"))])
+    _write_jsonl(cur, [_end(2, "0", "gen", 1, out=_out("gen-2.root"))])
+    _age(old, 3600)
+    _age(cur, 3600)                      # idle, but its job is live: never done
+    db = TelemetryDB(tmp_path / "telemetry.db")
+    assert db.ingest(tdir, live_jobs={"200.pbs"}) == 2
+    done = dict(db.conn.execute("SELECT path, done FROM jsonl_offsets"))
+    assert done == {"100.pbs/tasks_a.jsonl": 1, "200.pbs/tasks_b.jsonl": 0}
+
+    # a straggler line in the finished job: normal passes do not look...
+    _write_jsonl(old, [_end(3, "0", "gen", 1, out=_out("gen-3.root"))])
+    _write_jsonl(cur, [_end(4, "0", "gen", 1, out=_out("gen-4.root"))])
+    assert db.ingest(tdir, live_jobs={"200.pbs"}) == 1
+    # ...the final (full) pass does
+    assert db.ingest(tdir, live_jobs={"200.pbs"}, full=True) == 1
+    assert db.conn.execute("SELECT files FROM v_output_totals").fetchone() == (4,)
+
+
+def test_a_file_is_done_only_after_it_has_been_idle(tmp_path):
+    tdir = tmp_path / "telemetry"
+    path = tdir / "100.pbs" / "tasks_a.jsonl"
+    _write_jsonl(path, [_end(1, "0", "gen", 1, out=_out("gen-1.root"))])
+    db = TelemetryDB(tmp_path / "telemetry.db")
+    db.ingest(tdir)                                        # just written: not done
+    assert db.conn.execute("SELECT done FROM jsonl_offsets").fetchone() == (0,)
+    db.ingest(tdir, now=time.time() + tlm.DONE_AFTER_S + 1)
+    assert db.conn.execute("SELECT done FROM jsonl_offsets").fetchone() == (1,)
+
+
+def test_ingest_commits_once_per_pass_and_each_file_exactly_once(tmp_path, monkeypatch):
+    tdir = tmp_path / "telemetry"
+    for n in range(40):
+        _write_jsonl(tdir / "1.pbs" / f"tasks_h{n}.jsonl",
+                     [_end(n * 10 + k, "0", "gen", 1, out=_out(f"gen-{n}-{k}.root"))
+                      for k in range(5)])
+    db = TelemetryDB(tmp_path / "telemetry.db")
+    commits = []
+    db.conn.set_trace_callback(lambda sql: commits.append(sql) if sql == "COMMIT" else None)
+    assert db.ingest(tdir) == 200
+    assert len(commits) == 1
+
+    # small batches: several commits, still every row once and every offset at the end
+    db2 = TelemetryDB(tmp_path / "small.db")
+    monkeypatch.setattr(tlm, "INGEST_BATCH_ROWS", 7)
+    assert db2.ingest(tdir) == 200
+    assert db2.ingest(tdir) == 0
+    assert db2.conn.execute("SELECT count(*) FROM outputs").fetchone() == (200,)
+
+
+def test_databases_from_before_the_done_column_are_upgraded(tmp_path):
+    old = sqlite3.connect(tmp_path / "telemetry.db")
+    old.execute("CREATE TABLE jsonl_offsets (path TEXT PRIMARY KEY, offset INTEGER)")
+    old.execute("INSERT INTO jsonl_offsets VALUES ('1.pbs/tasks_a.jsonl', 10)")
+    old.commit()
+    old.close()
+    db = TelemetryDB(tmp_path / "telemetry.db")
+    assert db.conn.execute("SELECT path, offset, done FROM jsonl_offsets").fetchall() == [
+        ("1.pbs/tasks_a.jsonl", 10, 0)]
+
+
 def test_output_timeline_is_cumulative_per_stage_type(tmp_path):
     tdir = tmp_path / "telemetry"
     out = lambda n: [{"f": n, "b": 1, "nev": 10, "pot": 1.0}]  # noqa: E731
