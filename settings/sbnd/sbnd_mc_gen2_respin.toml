@@ -1,0 +1,46 @@
+[run]
+nsubruns = 1
+files_per_subrun = 1
+
+[workflow]
+file_list = "/home/twester/old_only.txt"
+subruns_per_caf = 1
+reco1_path = [
+	"/lus/flare/projects/neutrinoGPU/twester/sbnd_gen2_part2_prod/Gen2-2/reco1",
+	"/lus/flare/projects/neutrinoGPU/twester/sbnd_gen2_prod1/Gen2_2026/reco1",
+	"/lus/flare/projects/neutrinoGPU/twester/sbnd_gen2_prod2/Gen2_2026/reco1",
+	"/lus/flare/projects/neutrinoGPU/twester/sbnd_gen2_prod3/Gen2_2026/reco1",
+]
+# "/lus/flare/projects/neutrinoGPU/twester/sbnd_exclusive_prod_4096_2/kaon/reco1",
+# "/lus/flare/projects/neutrinoGPU/twester/sbnd_exclusive_prod_4096_3/kaon/reco1",
+
+[app.larsoft]
+software = "sbndcode"
+version = "v10_14_02_1101"
+qual = "e26:prof"
+experiment = "sbnd"
+lar_args = ""
+env_file = "/lus/flare/projects/neutrinoGPU/larsoft_hpc/envs/sbndcode-v10_14_02_1101.env"
+overlays = [
+	"/lus/flare/projects/neutrinoGPU/larsoft_hpc/images/larsoft-v10_14_02.squashfs",
+	"/lus/flare/projects/neutrinoGPU/larsoft_hpc/images/sbnd-v10_14_02_11_01_delta.squashfs"
+]
+
+[app.larsoft.tarballs]
+sbndcode = "/lus/flare/projects/neutrinoGPU/scisoft/tarballs/sbndcode-10.14.02.1101-slf7-x86_64-e26-prof.tar.bz2"
+sbnd_data = "/lus/flare/projects/neutrinoGPU/scisoft/tarballs/sbnd_data-01.43.00-noarch.tar.bz2"
+
+[job]
+queue = "debug"
+walltime = "1:00:00"
+nodes_per_block = 1
+allocation = "neutrinoGPU::debug2"
+retries = 0
+initialize_logging = false
+
+[workflow.fcls]
+reco2 = "standard_reco2_sbnd.fcl"
+caf = "cafmakerjob_sbnd_sce_systtools_and_fluxwgt_and_g4rw.fcl"
+
+[app.larsoft.metadata]
+mdprojectversion = "v10_14_02_11_01"
